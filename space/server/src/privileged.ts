@@ -31,6 +31,14 @@ export const Privileged = definePrivilegedContracts({
       mode: z.enum(["quote", "chart", "intraday"]),
       period: z.enum(["day", "week"]).optional(),
       lastCandleTs: z.number().int().nullable().optional(),
+      // Backfill range mode (chart mode, user 2026-11-28: 拉取近5年数据）:
+      // when backfillStartTs is set, fetch the candles in
+      // [backfillStartTs, firstCandleTs) — the history OLDER than the
+      // earliest cached candle — instead of the incremental/full pull.
+      // firstCandleTs null means the cache is empty and the range runs
+      // up to now (a fresh symbol's full ~5-year pull).
+      firstCandleTs: z.number().int().nullable().optional(),
+      backfillStartTs: z.number().int().optional(),
     }),
     response: z.object({
       quote: z.object({
@@ -54,7 +62,7 @@ export const Privileged = definePrivilegedContracts({
             turnover: z.number(),
           }),
         )
-        .max(600)
+        .max(2000)
         .optional(),
       intraday: z
         .object({
@@ -107,6 +115,14 @@ export const Privileged = definePrivilegedContracts({
       symbol: z.string().min(1).max(20).optional(),
       period: z.enum(["day", "week"]).optional(),
       lastCandleTs: z.number().int().nullable().optional(),
+      // Backfill range mode (chart mode, user 2026-11-28: 拉取近5年数据）:
+      // when backfillStartTs is set, page history-by-date over
+      // [backfillStartTs, firstCandleTs) — the history OLDER than the
+      // earliest cached candle — and return only those candles (no
+      // quote, no intraday). firstCandleTs null = empty cache, range
+      // runs up to now.
+      firstCandleTs: z.number().int().nullable().optional(),
+      backfillStartTs: z.number().int().optional(),
     }),
     response: z.object({
       quotes: z
@@ -177,7 +193,7 @@ export const Privileged = definePrivilegedContracts({
             turnover: z.number(),
           }),
         )
-        .max(1100)
+        .max(1600)
         .optional(),
       intraday: z
         .object({
@@ -439,6 +455,8 @@ async function fetchCoinbaseBundle(args: {
   mode: "quote" | "chart" | "intraday";
   period?: "day" | "week";
   lastCandleTs?: number | null;
+  firstCandleTs?: number | null;
+  backfillStartTs?: number;
 }): Promise<Bundle> {
   const now = Math.floor(Date.now() / 1000);
   const tickerRaw = (await getJson(`/products/${args.product}/ticker`)) as {
@@ -486,11 +504,23 @@ async function fetchCoinbaseBundle(args: {
 
   if (args.period === "day") {
     const lastTs = args.lastCandleTs ?? null;
+    if (args.backfillStartTs != null) {
+      // Backfill range mode: every daily bucket from the ~5-year target
+      // start up to the earliest cached candle (or now when the cache
+      // is empty). No intraday — the stored current session is not part
+      // of a history backfill and stays untouched.
+      const endTs = args.firstCandleTs ?? now + 3600;
+      const days = (
+        await candlesRange(args.product, 86400, args.backfillStartTs, endTs)
+      ).filter((c) => c.ts < endTs);
+      bundle.candles = days.map(toPoint);
+      return bundle;
+    }
     const days = lastTs
       ? (await candlesRange(args.product, 86400, lastTs - 86400, now + 3600)).filter(
           (c) => c.ts >= lastTs,
         )
-      : (await candlesRange(args.product, 86400, now - 500 * 86400, now + 3600)).slice(-500);
+      : await candlesRange(args.product, 86400, now - 1830 * 86400, now + 3600);
     bundle.candles = days.map(toPoint);
     // Intraday: minute candles for the current 24h cycle (20:00 ET start),
     // unelapsed minutes simply absent; avgPrice is the cumulative VWAP.
@@ -507,8 +537,23 @@ async function fetchCoinbaseBundle(args: {
 
   // week: aggregate daily buckets by ISO week (Monday 00:00 UTC).
   const lastTs = args.lastCandleTs ?? null;
-  const from = lastTs ? lastTs - 7 * 86400 : now - 1500 * 86400;
-  const days = await candlesRange(args.product, 86400, from, now + 3600);
+  let from = lastTs ? lastTs - 7 * 86400 : now - 1830 * 86400;
+  // Backfill range mode: aggregate only the weeks older than the
+  // earliest cached week candle, starting from that first week's
+  // Monday so its bar is complete; `cutoff` drops the week the cache
+  // already starts with (and anything newer).
+  let cutoff: number | null = null;
+  if (args.backfillStartTs != null) {
+    const dow = new Date(args.backfillStartTs * 1000).getUTCDay();
+    from = args.backfillStartTs - ((dow + 6) % 7) * 86400;
+    cutoff = args.firstCandleTs ?? now + 3600;
+  }
+  const days = await candlesRange(
+    args.product,
+    86400,
+    from,
+    cutoff ?? now + 3600,
+  );
   const weeks = new Map<number, ReturnType<typeof toPoint>>();
   for (const c of days) {
     const dow = new Date(c.ts * 1000).getUTCDay();
@@ -525,7 +570,8 @@ async function fetchCoinbaseBundle(args: {
     }
   }
   let arr = [...weeks.values()].sort((a, b) => a.ts - b.ts);
-  if (lastTs) arr = arr.filter((w) => w.ts >= lastTs);
+  if (cutoff != null) arr = arr.filter((w) => w.ts < cutoff);
+  else if (lastTs) arr = arr.filter((w) => w.ts >= lastTs);
   bundle.candles = arr;
   return bundle;
 }
@@ -1208,12 +1254,53 @@ type LbBundle = {
   }[];
 };
 
+/**
+ * Paged history-by-date pull over [startSec, endTs): ~1-year chunks
+ * (about 250 day bars each, safely under any per-request cap), merged
+ * and deduped by ts on the one throttled session. Only candles
+ * starting before endTs are kept, so the caller picks the exact seam:
+ * for a backfill endTs is the earliest cached candle (excluded — the
+ * cache already holds it), for a fresh pull it is tomorrow.
+ */
+async function lbHistoryRange(
+  session: LbSession,
+  symbol: string,
+  periodCode: number,
+  startSec: number,
+  endTs: number,
+): Promise<LbCandle[]> {
+  const byTs = new Map<number, LbCandle>();
+  const CHUNK = 365 * 24 * 3600;
+  for (let s = startSec; s < endTs; s += CHUNK) {
+    // +1 day on the end date so the exchange day containing endTs is
+    // fully covered; the ts filter below trims it back to the seam.
+    const e = Math.min(s + CHUNK, endTs + 24 * 3600);
+    const dateQuery = [
+      ...pbString(1, yyyymmdd(s)),
+      ...pbString(2, yyyymmdd(e)),
+    ];
+    const body = await session.call(LB_CMD.HISTORY_CANDLESTICKS, [
+      ...pbString(1, symbol),
+      ...pbInt(2, periodCode),
+      ...pbInt(3, 0), // adjust_type: no adjust (same as the MCP channel)
+      ...pbInt(4, 2), // query_type: by date
+      ...pbMsg(6, dateQuery),
+    ]);
+    for (const c of decodeCandles(body)) {
+      if (c.ts < endTs) byTs.set(c.ts, c);
+    }
+  }
+  return [...byTs.values()].sort((a, b) => a.ts - b.ts);
+}
+
 async function fetchLongbridgeBundle(args: {
   mode: "quotes" | "chart" | "intradayAll";
   symbols?: string[];
   symbol?: string;
   period?: "day" | "week";
   lastCandleTs?: number | null;
+  firstCandleTs?: number | null;
+  backfillStartTs?: number;
 }): Promise<LbBundle> {
   if (args.mode === "intradayAll") {
     // Watchlist sparklines: today's intraday for EVERY watchlist symbol,
@@ -1285,6 +1372,21 @@ async function fetchLongbridgeBundle(args: {
   const periodCode = LB_PERIOD[period] ?? 1000;
   const lastCandleTs = args.lastCandleTs ?? null;
   return lbWithSession(async (session) => {
+    if (args.backfillStartTs != null) {
+      // Backfill range mode (2026-11-28, 近5年回补）: only the candles
+      // older than the earliest cached one — no quote, no intraday, so
+      // a history backfill never disturbs the live data.
+      const endTs =
+        args.firstCandleTs ?? Math.floor(Date.now() / 1000) + 24 * 3600;
+      const candles = await lbHistoryRange(
+        session,
+        symbol,
+        periodCode,
+        args.backfillStartTs,
+        endTs,
+      );
+      return { quotes: [], candles };
+    }
     let quote: LbQuote | null = null;
     try {
       const body = await session.call(LB_CMD.QUOTE, multiSymbolBody([symbol]));
@@ -1311,12 +1413,25 @@ async function fetchLongbridgeBundle(args: {
         ...pbMsg(6, dateQuery),
       ]);
       candles = decodeCandles(body).filter((c) => c.ts >= lastCandleTs);
+    } else if (period === "day") {
+      // Fresh symbol: pull the full ~5 years by date. The plain
+      // candlesticks command caps at 500 bars — that cap is what kept
+      // every symbol's history at ~2 years until the 2026-11-28
+      // backfill widened the fetch range.
+      const nowSec = Math.floor(Date.now() / 1000);
+      candles = await lbHistoryRange(
+        session,
+        symbol,
+        periodCode,
+        nowSec - 1827 * 24 * 3600,
+        nowSec + 24 * 3600,
+      );
     } else {
-      const count = period === "day" ? 500 : 260;
+      // Week: 260 bars already span ~5 years.
       const body = await session.call(LB_CMD.CANDLESTICKS, [
         ...pbString(1, symbol),
         ...pbInt(2, periodCode),
-        ...pbInt(3, count),
+        ...pbInt(3, 260),
         ...pbInt(4, 0),
       ]);
       candles = decodeCandles(body);

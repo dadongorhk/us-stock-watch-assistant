@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 createChart,
@@ -8,7 +8,9 @@ HistogramSeries,
 LineSeries,
 LineStyle,
 type IChartApi,
+type IPriceLine,
 type ISeriesApi,
+type Logical,
 type LogicalRange,
 type MouseEventParams,
 type SeriesMarker,
@@ -84,11 +86,494 @@ const DAY_DEFAULT_VISIBLE_BARS = 126;
 // charts) and 62px fits the longest realistic label at that size
 // without truncation: a five-figure price with decimals ("90000.00",
 // BTC) or the latest-price tag ("61459.61") on the candle axis, a
-// percent move ("+2.50%") on the intraday axis, and "100.00" on the
-// thermometer's right axis, each with the library's ~14px of
+// percent move ("+2.50%") on the intraday axis, and the thermometer's
+// "42.85%" last-value tag on its right axis, each with the library's ~14px of
 // border/tick/padding overhead to spare. (Narrowed from 76px at 11px
 // per the user, 2026-11-27: the axis was crowding the plot.)
 const CHART_AXIS_WIDTH = 62;
+
+// Crosshair value tags on the right axis (user, 2026-11-28: 拖动历史
+// 数据显示的 746.040 和 52.29%，底色从黑色改成浅黄色，并用一样的虚线
+// 围绕一圈）. The library draws its crosshair axis labels on canvas
+// with a solid dark fill and offers no border control, so on all three
+// charts the native horizontal-line label is switched off
+// (crosshair.horzLine.labelVisible: false) and an HTML tag takes its
+// place: light-yellow fill, dark text, and a 1px dashed border in the
+// crosshair line's own gray (#9598A1, the library default the dashed
+// crosshair lines already use). The text comes from the series' own
+// price formatter, so it is byte-identical to the native label it
+// replaces (746.040 on the candles, 52.29% on the thermometer,
+// +x.xx% on the intraday panel). Direct interaction drives a chart's
+// tag from its crosshair-move events; the position the cross-chart
+// sync sets on the other chart is placed by the sync wiring itself,
+// because the library emits no event for synthetic positions.
+// The at-rest last-value tags (red price tag, green temperature tag)
+// are series labels, not crosshair labels, and stay untouched.
+const CROSSHAIR_TAG_BG = "#fff59d";
+const CROSSHAIR_TAG_TEXT = "#131722";
+const CROSSHAIR_TAG_BORDER = "1px dashed #9598A1";
+const CROSSHAIR_TAG_HEIGHT = 18;
+
+/** Shared inline style for a crosshair value tag; the mount-effect
+ * handler only moves it (top / opacity / textContent) via the ref. */
+const crosshairTagStyle: CSSProperties = {
+  width: CHART_AXIS_WIDTH,
+  height: CROSSHAIR_TAG_HEIGHT,
+  top: 0,
+  opacity: 0,
+  backgroundColor: CROSSHAIR_TAG_BG,
+  color: CROSSHAIR_TAG_TEXT,
+  border: CROSSHAIR_TAG_BORDER,
+  borderRadius: 3,
+  fontSize: 11,
+  fontWeight: 600,
+  transform: "translateY(-50%)",
+  transition: "opacity 80ms linear",
+};
+
+/**
+ * Positions one chart's HTML crosshair tag (see CROSSHAIR_TAG_*
+ * above): text set by the caller (already formatted by the series'
+ * own price formatter — exactly the native label's text), vertically
+ * centered on y and clamped inside the pane.
+ */
+function positionCrosshairTag(
+  chart: IChartApi,
+  el: HTMLDivElement,
+  text: string,
+  y: number,
+): void {
+  el.textContent = text;
+  const paneH = chart.panes()[0]?.getHeight() ?? 0;
+  const half = CROSSHAIR_TAG_HEIGHT / 2;
+  const clamped =
+    paneH > CROSSHAIR_TAG_HEIGHT
+      ? Math.max(half, Math.min(y, paneH - half))
+      : y;
+  el.style.top = `${clamped}px`;
+  el.style.opacity = "1";
+}
+
+/**
+ * Shows one chart's HTML crosshair tag for a known VALUE (the
+ * cross-chart sync path): the y comes from the series' own price →
+ * coordinate conversion. A null value or an unconvertible one hides
+ * the tag instead.
+ *
+ * This entry point exists because the library emits NO
+ * crosshair-move event for positions set via setCrosshairPosition
+ * (its synthetic-position path skips the event), so the synced
+ * chart's tag can never be driven by that chart's own subscription —
+ * the sync code that sets the position must place the tag itself.
+ */
+function showCrosshairTagForValue(
+  chart: IChartApi,
+  series: () => ISeriesApi<SeriesType> | null,
+  tag: () => HTMLDivElement | null,
+  value: number | null,
+): void {
+  const el = tag();
+  if (!el) return;
+  const s = series();
+  if (!s || value == null || !Number.isFinite(value)) {
+    el.style.opacity = "0";
+    return;
+  }
+  let y: number | null = null;
+  try {
+    y = s.priceToCoordinate(value);
+  } catch {
+    y = null;
+  }
+  if (y == null) {
+    el.style.opacity = "0";
+    return;
+  }
+  positionCrosshairTag(chart, el, s.priceFormatter().format(value), y);
+}
+
+// Snapped horizontal crosshair line for the candle / thermometer pair
+// (user, 2026-11-28: 为什么我在日K线上面拖动价格，标签不是跳转到K线
+// 上面的，而是虚线在下方？). The library's native horzLine follows the
+// pointer's free Y, so while dragging across the candles the dashed
+// line floated wherever the finger happened to be — visibly BELOW the
+// candle the yellow tag was quoting (the tag read the hovered bar's
+// price level, the line sat at finger height). Both pair charts
+// therefore switch the native horzLine OFF (visible: false; its label
+// was already off) and draw the horizontal line as a dashed price line
+// on the chart's main series, repositioned by the same code — and from
+// the same VALUE — that places the yellow tag: the hovered time's own
+// value (candle close above, temperature below). Line and tag are set
+// from one variable in both the direct handler and the cross-chart
+// sync, so they cannot drift apart again, and the line lands exactly
+// on the candle / temperature point at the dragged time, in sync with
+// the other chart's line and tag. The native vertLine (and its time
+// label) is untouched. The intraday panel keeps the free native line:
+// there the tag reads the pointer's own Y too, so the pair already
+// agrees, and a minute line has no single "bar value" to snap to.
+const SNAP_LINE_COLOR = "#9598A1";
+
+/** Lazily-created dashed price line standing in for one pair chart's
+ * native crosshair horzLine (see SNAP_LINE_COLOR above). The series
+ * effect recreates the series on every data / toggle change, which
+ * destroys the old series' price lines with it, so the state remembers
+ * which series instance its line belongs to and drops the stale handle
+ * untouched when the instance changes. */
+interface SnapLineState {
+  series: ISeriesApi<SeriesType> | null;
+  line: IPriceLine | null;
+}
+
+/**
+ * Moves one pair chart's snapped horizontal line to VALUE (the hovered
+ * time's candle close / temperature), or hides it for a null value.
+ * Called with the same value that places the chart's yellow tag, from
+ * both the direct-interaction handler and the cross-chart sync.
+ */
+function placeSnapLine(
+  snap: SnapLineState,
+  series: ISeriesApi<SeriesType> | null,
+  value: number | null,
+): void {
+  if (!series) {
+    snap.series = null;
+    snap.line = null;
+    return;
+  }
+  if (snap.series !== series) {
+    // The old line died with the old series instance; never touch it.
+    snap.series = series;
+    snap.line = null;
+  }
+  if (value == null || !Number.isFinite(value)) {
+    snap.line?.applyOptions({ lineVisible: false });
+    return;
+  }
+  if (!snap.line) {
+    snap.line = series.createPriceLine({
+      price: value,
+      color: SNAP_LINE_COLOR,
+      lineWidth: 1,
+      lineStyle: LineStyle.Dashed,
+      axisLabelVisible: false,
+      title: "",
+    });
+    return;
+  }
+  snap.line.applyOptions({ price: value, lineVisible: true });
+}
+
+/**
+ * Builds the crosshair-move handler that drives one chart's HTML
+ * crosshair tag (see CROSSHAIR_TAG_* above) for DIRECT interaction
+ * with that chart: the value comes from the series' own coordinate
+ * conversion at the crosshair's y, formatted by the series' own
+ * price formatter. Anything else — pointer left, crosshair cleared,
+ * series mid-rebuild — hides the tag. (The SYNCED position on the
+ * other chart is placed by showCrosshairTagForValue from the sync
+ * wiring, since programmatic sets emit no event.)
+ */
+function makeCrosshairTagHandler(
+  chart: IChartApi,
+  series: () => ISeriesApi<SeriesType> | null,
+  tag: () => HTMLDivElement | null,
+): (param: MouseEventParams<Time>) => void {
+  return (param) => {
+    const el = tag();
+    if (!el) return;
+    const s = series();
+    const y = param.point?.y ?? null;
+    if (!s || param.time === undefined || y == null) {
+      el.style.opacity = "0";
+      return;
+    }
+    let value: number | null = null;
+    try {
+      value = s.coordinateToPrice(y);
+    } catch {
+      value = null;
+    }
+    if (value == null || !Number.isFinite(value)) {
+      el.style.opacity = "0";
+      return;
+    }
+    positionCrosshairTag(chart, el, s.priceFormatter().format(value), y);
+  };
+}
+
+/**
+ * Half-blank pan clamp (user, 2026-11-28: 往左拉动图表，最多空白
+ * 区域只有一半）: dragging a chart left shoves the data toward the
+ * left edge and opens blank space on the right of the last bar. That
+ * blank may take at most half the visible width — equivalently, the
+ * range's right end may overshoot the last bar's index by at most
+ * half the visible bar count. Past that the range is shifted back,
+ * width untouched (zoom level preserved), so the view stops dead at
+ * the half-blank position; dragging back right and normal browsing
+ * are unaffected (the clamp only ever pulls `to` down). Shared by
+ * the pair charts' range sync, the manual drag wiring below, and
+ * the intraday panel.
+ */
+function clampHalfBlankRange(
+  range: LogicalRange,
+  barCount: number,
+): LogicalRange {
+  if (!barCount || barCount <= 0) return range;
+  const width = range.to - range.from;
+  if (!(width > 0)) return range;
+  const maxTo = barCount - 1 + width / 2;
+  if (range.to <= maxTo + 1e-9) return range;
+  const shift = range.to - maxTo;
+  return {
+    from: (range.from - shift) as Logical,
+    to: maxTo as Logical,
+  };
+}
+
+interface ClampedDragOptions {
+  /** The visible logical range the drag starts from / reads. */
+  getRange: () => LogicalRange | null;
+  /** Applies a (already clamped) range. */
+  setRange: (range: LogicalRange) => void;
+  /** Bars on the chart's time scale, for the half-blank clamp. */
+  getBarCount: () => number;
+  /** Plot width in px (the time scale's width), for px→bar math. */
+  getPlotWidth: () => number;
+  /** Height of the time-axis strip at the element's bottom: drags
+   * starting there belong to the library's axis scaling, not to
+   * scrolling (0 when the chart hides its time axis). Drags starting
+   * on the right price-axis strip are likewise left to the library. */
+  bottomStripPx?: number;
+  /** Called on every pointerdown that may start a drag. */
+  onGestureStart?: () => void;
+  /** Consulted once per gesture, at the first move: returning false
+   * makes the whole gesture a non-scroll (the touch long-press
+   * crosshair tracking mode — see the wiring in the chart effects).
+   * Receives the gesture's pointer type: mouse drags always scroll
+   * (the library sets the crosshair on pressed mouse moves too, so
+   * a crosshair event proves nothing there). */
+  shouldScroll?: (pointerType: string) => boolean;
+}
+
+/**
+ * Manual horizontal drag scrolling with the half-blank clamp built
+ * into every move (user, 2026-11-28: 推到一半的时候，再往左推一下，
+ * 就会出现图片，一会儿又复原了到一半）. The chart library's own
+ * drag CANNOT be clamped from outside: its time-scale scroll math
+ * recomputes the offset on every move event from a snapshot taken
+ * at the gesture's start (rightOffset = gesture-start offset +
+ * total displacement), so a correction applied through
+ * setVisibleLogicalRange while the finger is down is overwritten by
+ * the very next move event. The dragged chart sailed on to the
+ * library's internal bound — only ~2 bars left visible; the user's
+ * screenshot shows exactly that: the candle pane empty but for a
+ * sliver while the synced thermometer, which only ever received the
+ * clamped range, sat correctly at half blank — and only when the
+ * finger lifted did the subscription clamp get the final word and
+ * the chart snap back to half （一会儿又复原）. So the charts are
+ * created with the library's drag scrolling off (handleScroll's
+ * pressedMouseMove / horzTouchDrag / vertTouchDrag; wheel scrolling
+ * and pinch / axis scaling stay with the library, backstopped by
+ * the range-subscription clamp) and this wiring drives the visible
+ * range itself from pointer events, running every candidate range
+ * through clampHalfBlankRange BEFORE it is set: an overshoot state
+ * is never handed to the chart, so it can never be painted, however
+ * far or fast the drag goes. A flick keeps the library's kinetic
+ * feel: the release velocity glides on a decaying rAF tail through
+ * the same clamped setter and stops dead at the boundary.
+ *
+ * The library keeps the rest of the gesture: on mouse drags its
+ * pressed-move handler still sets the crosshair position (that call
+ * is not gated by the scroll options), and on touch the long-press
+ * tracking mode still moves the crosshair without scrolling — the
+ * chart effects detect it (a crosshair-move event with a time
+ * arrives while the finger is held still, before any drag move)
+ * and report it through shouldScroll so this wiring stands down
+ * for that gesture. The element needs `touch-action: none` so the
+ * browser never takes the gesture over as a page scroll.
+ */
+function attachClampedDrag(
+  el: HTMLElement,
+  opts: ClampedDragOptions,
+): () => void {
+  let drag: {
+    pointerId: number;
+    pointerType: string;
+    startX: number;
+    startRange: LogicalRange;
+    decided: boolean;
+    scrolling: boolean;
+    movedPx: number;
+    samples: { t: number; shift: number }[];
+  } | null = null;
+  let activePointers = 0;
+  let kineticRaf = 0;
+
+  const stopKinetic = () => {
+    if (kineticRaf) cancelAnimationFrame(kineticRaf);
+    kineticRaf = 0;
+  };
+
+  const startKinetic = (velocityBarsPerMs: number, fromRange: LogicalRange) => {
+    stopKinetic();
+    let last = performance.now();
+    let range = fromRange;
+    let v = velocityBarsPerMs;
+    const step = (now: number) => {
+      kineticRaf = 0;
+      const dt = Math.min(100, now - last);
+      last = now;
+      if (dt <= 0) {
+        kineticRaf = requestAnimationFrame(step);
+        return;
+      }
+      const shift = v * dt;
+      v *= Math.pow(0.997, dt);
+      const candidate = clampHalfBlankRange(
+        {
+          from: (range.from + shift) as Logical,
+          to: (range.to + shift) as Logical,
+        },
+        opts.getBarCount(),
+      );
+      const moved =
+        Math.abs(candidate.from - range.from) > 1e-9 ||
+        Math.abs(candidate.to - range.to) > 1e-9;
+      if (moved) {
+        range = candidate;
+        try {
+          opts.setRange(candidate);
+        } catch {
+          return; // chart disposed mid-glide
+        }
+      }
+      const plotWidth = opts.getPlotWidth();
+      const widthBars = range.to - range.from;
+      const barSpacingPx = widthBars > 0 ? plotWidth / widthBars : 0;
+      const minV = barSpacingPx > 0 ? 0.15 / barSpacingPx : 0;
+      // Stop at the clamp boundary (a push that no longer moves the
+      // range) or when the glide decays to the library's own
+      // minimum kinetic speed.
+      if (!moved || Math.abs(v) < minV) return;
+      kineticRaf = requestAnimationFrame(step);
+    };
+    kineticRaf = requestAnimationFrame(step);
+  };
+
+  const onPointerDown = (e: PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    activePointers += 1;
+    stopKinetic();
+    if (activePointers > 1) {
+      // A second finger means pinch zoom — the library's gesture,
+      // not this wiring's. Abandon any drag in progress.
+      drag = null;
+      return;
+    }
+    opts.onGestureStart?.();
+    const rect = el.getBoundingClientRect();
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+    const plotWidth = opts.getPlotWidth();
+    if (
+      plotWidth > 0 &&
+      (localX > plotWidth || localY > rect.height - (opts.bottomStripPx ?? 0))
+    ) {
+      // Started on the right price axis or the time-axis strip:
+      // the library's axis scaling owns those drags.
+      drag = null;
+      return;
+    }
+    const startRange = opts.getRange();
+    if (!startRange) {
+      drag = null;
+      return;
+    }
+    drag = {
+      pointerId: e.pointerId,
+      pointerType: e.pointerType,
+      startX: e.clientX,
+      startRange,
+      decided: false,
+      scrolling: false,
+      movedPx: 0,
+      samples: [],
+    };
+  };
+
+  const onPointerMove = (e: PointerEvent) => {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    if (!drag.decided) {
+      drag.decided = true;
+      drag.scrolling = opts.shouldScroll
+        ? opts.shouldScroll(drag.pointerType)
+        : true;
+    }
+    if (!drag.scrolling) return;
+    const plotWidth = opts.getPlotWidth();
+    const widthBars = drag.startRange.to - drag.startRange.from;
+    if (plotWidth <= 0 || !(widthBars > 0)) return;
+    const dx = e.clientX - drag.startX;
+    drag.movedPx = Math.max(drag.movedPx, Math.abs(dx));
+    // Finger moves left (dx < 0) → the window moves toward the
+    // future: the range shifts up by the dragged bar count.
+    const shift = (-dx * widthBars) / plotWidth;
+    const now = performance.now();
+    drag.samples.push({ t: now, shift });
+    while (drag.samples.length > 2 && now - drag.samples[0]!.t > 120) {
+      drag.samples.shift();
+    }
+    const candidate = clampHalfBlankRange(
+      {
+        from: (drag.startRange.from + shift) as Logical,
+        to: (drag.startRange.to + shift) as Logical,
+      },
+      opts.getBarCount(),
+    );
+    try {
+      opts.setRange(candidate);
+    } catch {
+      // chart disposed mid-drag
+    }
+  };
+
+  const onPointerEnd = (e: PointerEvent) => {
+    activePointers = Math.max(0, activePointers - 1);
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    const finished = drag;
+    drag = null;
+    if (!finished.scrolling || finished.movedPx < 12) return;
+    // Release velocity from the recent samples, in bars per ms,
+    // capped at the library kinetic animation's own maximum speed.
+    const samples = finished.samples;
+    const first = samples[0];
+    const lastSample = samples[samples.length - 1];
+    if (!first || !lastSample || lastSample.t <= first.t) return;
+    const current = opts.getRange();
+    if (!current) return;
+    const plotWidth = opts.getPlotWidth();
+    const widthBars = current.to - current.from;
+    const barSpacingPx = widthBars > 0 ? plotWidth / widthBars : 0;
+    if (barSpacingPx <= 0) return;
+    let v = (lastSample.shift - first.shift) / (lastSample.t - first.t);
+    const maxV = 6 / barSpacingPx;
+    if (Math.abs(v) > maxV) v = Math.sign(v) * maxV;
+    if (Math.abs(v) < 0.15 / barSpacingPx) return;
+    startKinetic(v, current);
+  };
+
+  el.addEventListener("pointerdown", onPointerDown);
+  window.addEventListener("pointermove", onPointerMove);
+  window.addEventListener("pointerup", onPointerEnd);
+  window.addEventListener("pointercancel", onPointerEnd);
+  return () => {
+    stopKinetic();
+    el.removeEventListener("pointerdown", onPointerDown);
+    window.removeEventListener("pointermove", onPointerMove);
+    window.removeEventListener("pointerup", onPointerEnd);
+    window.removeEventListener("pointercancel", onPointerEnd);
+  };
+}
 
 // The thermometer is its own chart under the candle chart (user,
 // 2026-11-28, after repeated rounds of the in-chart pane still coming
@@ -573,6 +1058,11 @@ function ChartView({
   // recreates the series whenever data / toggles change).
   const candleSeriesRef = useRef<ISeriesApi<SeriesType> | null>(null);
   const thermoSeriesRef = useRef<ISeriesApi<SeriesType> | null>(null);
+  // HTML crosshair value tags on the right axis (light yellow, dashed
+  // border — see CROSSHAIR_TAG_*), positioned by direct style writes
+  // from the crosshair-move handlers, never through React state.
+  const candleTagRef = useRef<HTMLDivElement>(null);
+  const thermoTagRef = useRef<HTMLDivElement>(null);
   // Latest values by chart time, for crosshair lookups: hovering one
   // chart places the other's crosshair on the same time with that
   // chart's own value (close on the candles, temperature below).
@@ -601,6 +1091,12 @@ function ChartView({
   // snapshots the range while the old series are still in place and
   // the effect body restores it after the new data is set.
   const savedRangeRef = useRef<LogicalRange | null>(null);
+  // Bar count of the currently loaded series, read by the mount
+  // effect's pan clamp (below). A ref, not state: the charts are
+  // created once per mount while the series effect swaps data in
+  // underneath them (refresh, toggles), and the clamp must always
+  // measure against the bars actually on the time scale.
+  const barCountRef = useRef(0);
   const maKey = MA_DEFS.map((d) => (maOn[d.n] ? d.n : 0)).join(",");
 
   useEffect(() => {
@@ -629,6 +1125,23 @@ function ChartView({
       height: candleEl.clientHeight,
       layout,
       grid,
+      // Native crosshair price label off — the HTML tag below renders
+      // it instead (light yellow, dashed border). The native horzLine
+      // is off too: it follows the pointer's free Y and drifted away
+      // from the tag while dragging (user, 2026-11-28: 虚线在下方） —
+      // a snapped dashed price line takes its place (see
+      // placeSnapLine). The time-axis label (vertLine) keeps the
+      // native look.
+      crosshair: { horzLine: { labelVisible: false, visible: false } },
+      // Drag scrolling is OURS, not the library's (see
+      // attachClampedDrag): its gesture-anchored scroll math cannot
+      // be clamped mid-drag. Wheel scrolling stays with the library.
+      handleScroll: {
+        mouseWheel: true,
+        pressedMouseMove: false,
+        horzTouchDrag: false,
+        vertTouchDrag: false,
+      },
       leftPriceScale: { visible: false },
       rightPriceScale: {
         borderColor: "#2a2e39",
@@ -657,6 +1170,17 @@ function ChartView({
       height: thermoEl.clientHeight,
       layout,
       grid,
+      // Same snapped-line treatment as the candle chart above: the
+      // native horzLine (free pointer Y) is off, a dashed price line
+      // on the temperature series carries the horizontal line.
+      crosshair: { horzLine: { labelVisible: false, visible: false } },
+      // Same manual drag treatment as the candle chart above.
+      handleScroll: {
+        mouseWheel: true,
+        pressedMouseMove: false,
+        horzTouchDrag: false,
+        vertTouchDrag: false,
+      },
       leftPriceScale: { visible: false },
       rightPriceScale: {
         visible: true,
@@ -676,35 +1200,150 @@ function ChartView({
     // A programmatic set fires the other chart's subscription with the
     // range it already shows, so the equality check swallows the echo
     // and the pair can never chase each other.
-    const syncRangeTo = (target: IChartApi) => (range: LogicalRange | null) => {
-      if (!range) return;
-      const cur = target.timeScale().getVisibleLogicalRange();
-      if (
-        cur &&
-        Math.abs(cur.from - range.from) < 0.001 &&
-        Math.abs(cur.to - range.to) < 0.001
-      ) {
-        return;
-      }
-      target.timeScale().setVisibleLogicalRange(range);
-    };
-    const onCandleRange = syncRangeTo(thermoChart);
-    const onThermoRange = syncRangeTo(candleChart);
+    //
+    // The half-blank clamp (clampHalfBlankRange) runs here as the
+    // BACKSTOP for every range change that does not come from the
+    // manual drag wiring below — mouse-wheel scrolling, pinch zoom,
+    // axis scaling, programmatic restores: none of those is anchored
+    // to a gesture snapshot, so a correction issued here sticks. The
+    // drag itself is driven by attachClampedDrag further down, which
+    // clamps every candidate range before setting it (the library's
+    // own drag overwrote corrections mid-gesture — see its comment).
+    let clampingRange = false;
+    const syncRangeTo =
+      (source: IChartApi, target: IChartApi) =>
+      (range: LogicalRange | null) => {
+        if (!range || clampingRange) return;
+        const clamped = clampHalfBlankRange(range, barCountRef.current);
+        if (clamped.from !== range.from || clamped.to !== range.to) {
+          // Over the half-blank limit: pin BOTH charts to the clamped
+          // range. The guard swallows the subscriptions these sets
+          // fire, so the pair settles exactly on the boundary instead
+          // of echoing back and forth.
+          clampingRange = true;
+          try {
+            source.timeScale().setVisibleLogicalRange(clamped);
+            target.timeScale().setVisibleLogicalRange(clamped);
+          } finally {
+            clampingRange = false;
+          }
+          return;
+        }
+        const cur = target.timeScale().getVisibleLogicalRange();
+        if (
+          cur &&
+          Math.abs(cur.from - clamped.from) < 0.001 &&
+          Math.abs(cur.to - clamped.to) < 0.001
+        ) {
+          return;
+        }
+        target.timeScale().setVisibleLogicalRange(clamped);
+      };
+    const onCandleRange = syncRangeTo(candleChart, thermoChart);
+    const onThermoRange = syncRangeTo(thermoChart, candleChart);
     candleChart.timeScale().subscribeVisibleLogicalRangeChange(onCandleRange);
     thermoChart.timeScale().subscribeVisibleLogicalRangeChange(onThermoRange);
 
+    // Manual drag scrolling (see attachClampedDrag): a drag on
+    // either chart drives BOTH charts' ranges, each candidate
+    // clamped before it is set, so no overshoot state ever reaches
+    // either chart. Touch long-press tracking detection: while a
+    // touch is held still, the library enters crosshair tracking
+    // mode and fires crosshair-move events carrying a time; a plain
+    // touch scroll drag fires none (its touch-move path never sets
+    // the crosshair). The flag resets at every gesture start and is
+    // consulted at the first drag move — set means the gesture is
+    // crosshair tracking, and the drag wiring stands down so the
+    // crosshair keeps the finger to itself. Mouse drags always
+    // scroll: there the library sets the crosshair on pressed moves
+    // as well, so both happen together, exactly as before.
+    let touchCrosshairSeen = false;
+    const noteCrosshair = (param: MouseEventParams<Time>) => {
+      if (param.time !== undefined) touchCrosshairSeen = true;
+    };
+    candleChart.subscribeCrosshairMove(noteCrosshair);
+    thermoChart.subscribeCrosshairMove(noteCrosshair);
+    const setPairRange = (range: LogicalRange) => {
+      candleChart.timeScale().setVisibleLogicalRange(range);
+      thermoChart.timeScale().setVisibleLogicalRange(range);
+    };
+    const dragShouldScroll = (pointerType: string) =>
+      pointerType === "mouse" || !touchCrosshairSeen;
+    const resetCrosshairSeen = () => {
+      touchCrosshairSeen = false;
+    };
+    // Plot width for the drag math. NOT chart.timeScale().width():
+    // that reads the time-axis WIDGET's size, and the library zeroes
+    // the widget's width when the time axis is hidden (chart-widget:
+    // `width: timeAxisVisible ? paneWidth : 0`). The candle chart
+    // hides its time axis (the shared axis lives on the thermometer),
+    // so its timeScale().width() is 0 — attachClampedDrag read that
+    // as "no plot" and stood down on every move, leaving the candle
+    // chart undraggable while the thermometer (visible axis, real
+    // width) scrolled fine (user, 2026-11-28: 滑动温度计是可以滑动
+    // 的，但是拖动日K图没有反应）. Derive it from the element
+    // instead: element width minus the right price axis (the left
+    // scale is hidden on both pair charts) — the same derivation the
+    // intraday panel uses for its label clamping.
+    const plotWidthOf = (chart: IChartApi, el: HTMLElement) => {
+      let axisW = CHART_AXIS_WIDTH;
+      try {
+        axisW = chart.priceScale("right").width() || axisW;
+      } catch {
+        // chart disposed — keep the fallback width
+      }
+      return Math.max(0, el.clientWidth - axisW);
+    };
+    const detachCandleDrag = attachClampedDrag(candleEl, {
+      getRange: () => candleChart.timeScale().getVisibleLogicalRange(),
+      setRange: setPairRange,
+      getBarCount: () => barCountRef.current,
+      getPlotWidth: () => plotWidthOf(candleChart, candleEl),
+      onGestureStart: resetCrosshairSeen,
+      shouldScroll: dragShouldScroll,
+    });
+    const detachThermoDrag = attachClampedDrag(thermoEl, {
+      getRange: () => thermoChart.timeScale().getVisibleLogicalRange(),
+      setRange: setPairRange,
+      getBarCount: () => barCountRef.current,
+      // Same derivation as the candle chart (identical value here —
+      // element minus right axis equals the pane width its visible
+      // time-axis widget reports — but immune to the hidden-axis
+      // zero-width trap if this chart's axis is ever hidden too).
+      getPlotWidth: () => plotWidthOf(thermoChart, thermoEl),
+      // The thermometer carries the pair's visible time axis: drags
+      // starting on it belong to the library's axis scaling.
+      bottomStripPx: 26,
+      onGestureStart: resetCrosshairSeen,
+      shouldScroll: dragShouldScroll,
+    });
+
     // One crosshair across both charts: hovering either places the
-    // other's crosshair on the same time with that chart's own value.
-    // lastSync records the position this wiring last set, so an event
-    // echoing back from a programmatic set is recognized and dropped.
+    // other's crosshair on the same time with that chart's own value
+    // (user, 2026-11-28 follow-up: 在任一图上拖动，另一图的十字线与
+    // 右轴数值标签都要同步出现，移出时两边一起消失）. lastSync records
+    // the position this wiring last set, so an event echoing back
+    // from a programmatic set is recognized and dropped.
+    // The target chart's HTML crosshair tag is placed HERE, alongside
+    // setCrosshairPosition: the library emits no crosshair-move
+    // event for synthetic positions, so the target's own tag handler
+    // would never see them (see showCrosshairTagForValue).
     let lastSync: { target: "candle" | "thermo"; time: number | null } | null =
       null;
+    // Snapped horizontal lines (see placeSnapLine): one per pair
+    // chart, moved by this sync wiring for the TARGET chart and by the
+    // direct handlers below for the chart under the pointer — always
+    // from the same value as that chart's yellow tag.
+    const candleSnap: SnapLineState = { series: null, line: null };
+    const thermoSnap: SnapLineState = { series: null, line: null };
     const makeCrosshairSync =
       (
         targetName: "candle" | "thermo",
         target: IChartApi,
         series: () => ISeriesApi<SeriesType> | null,
         values: () => Map<number, number>,
+        tag: () => HTMLDivElement | null,
+        snap: SnapLineState,
       ) =>
       (param: MouseEventParams<Time>) => {
         const time = (param.time as UTCTimestamp | undefined) ?? null;
@@ -720,8 +1359,12 @@ function ChartView({
         lastSync = { target: targetName, time: time as number | null };
         if (!s || time == null || value == null) {
           target.clearCrosshairPosition();
+          placeSnapLine(snap, s, null);
+          showCrosshairTagForValue(target, series, tag, null);
         } else {
           target.setCrosshairPosition(value, time, s);
+          placeSnapLine(snap, s, value);
+          showCrosshairTagForValue(target, series, tag, value);
         }
       };
     const onCandleCrosshair = makeCrosshairSync(
@@ -729,15 +1372,64 @@ function ChartView({
       thermoChart,
       () => thermoSeriesRef.current,
       () => crosshairDataRef.current.thermoByTime,
+      () => thermoTagRef.current,
+      thermoSnap,
     );
     const onThermoCrosshair = makeCrosshairSync(
       "candle",
       candleChart,
       () => candleSeriesRef.current,
       () => crosshairDataRef.current.closeByTime,
+      () => candleTagRef.current,
+      candleSnap,
     );
     candleChart.subscribeCrosshairMove(onCandleCrosshair);
     thermoChart.subscribeCrosshairMove(onThermoCrosshair);
+
+    // Direct interaction with a pair chart: the chart's own snapped
+    // line and yellow tag both take the hovered time's own value (the
+    // candle's close / the temperature at that time) — never the
+    // pointer's free Y — so the dashed line sits ON the candle /
+    // temperature point at the dragged time and the tag reads that
+    // same value (user, 2026-11-28: 标签不是跳转到K线上面的，而是
+    // 虚线在下方）. The synced position on the other chart is placed
+    // by the sync wiring above, from the same per-time values.
+    const makeSnappedHandler =
+      (
+        chart: IChartApi,
+        series: () => ISeriesApi<SeriesType> | null,
+        values: () => Map<number, number>,
+        tag: () => HTMLDivElement | null,
+        snap: SnapLineState,
+      ) =>
+      (param: MouseEventParams<Time>) => {
+        const s = series();
+        const time = (param.time as UTCTimestamp | undefined) ?? null;
+        const value = time != null ? values().get(time as number) : undefined;
+        if (!s || time == null || value == null) {
+          placeSnapLine(snap, s, null);
+          showCrosshairTagForValue(chart, series, tag, null);
+          return;
+        }
+        placeSnapLine(snap, s, value);
+        showCrosshairTagForValue(chart, series, tag, value);
+      };
+    const onCandleTag = makeSnappedHandler(
+      candleChart,
+      () => candleSeriesRef.current,
+      () => crosshairDataRef.current.closeByTime,
+      () => candleTagRef.current,
+      candleSnap,
+    );
+    const onThermoTag = makeSnappedHandler(
+      thermoChart,
+      () => thermoSeriesRef.current,
+      () => crosshairDataRef.current.thermoByTime,
+      () => thermoTagRef.current,
+      thermoSnap,
+    );
+    candleChart.subscribeCrosshairMove(onCandleTag);
+    thermoChart.subscribeCrosshairMove(onThermoTag);
 
     // Keep the thermometer's locked-axis band inside the tick-span
     // window (see the constants comment by THERMO_BOTTOM_RESERVE_PX):
@@ -782,6 +1474,10 @@ function ChartView({
     ro.observe(thermoEl);
     return () => {
       ro.disconnect();
+      detachCandleDrag();
+      detachThermoDrag();
+      candleChart.unsubscribeCrosshairMove(noteCrosshair);
+      thermoChart.unsubscribeCrosshairMove(noteCrosshair);
       candleChart
         .timeScale()
         .unsubscribeVisibleLogicalRangeChange(onCandleRange);
@@ -790,6 +1486,8 @@ function ChartView({
         .unsubscribeVisibleLogicalRangeChange(onThermoRange);
       candleChart.unsubscribeCrosshairMove(onCandleCrosshair);
       thermoChart.unsubscribeCrosshairMove(onThermoCrosshair);
+      candleChart.unsubscribeCrosshairMove(onCandleTag);
+      thermoChart.unsubscribeCrosshairMove(onThermoTag);
       candleChart.remove();
       thermoChart.remove();
       candleChartRef.current = null;
@@ -813,6 +1511,10 @@ function ChartView({
 
     {
       const settings = data.settings;
+      // The pan clamp in the mount effect measures overshoot against
+      // the bars actually loaded (the thermometer's whitespace spacer
+      // carries the same candle times, so one count serves both).
+      barCountRef.current = data.candles.length;
       const thermoByTime = new Map(data.thermo.map((t) => [t.time, t]));
       crosshairDataRef.current = {
         closeByTime: new Map(
@@ -946,6 +1648,28 @@ function ChartView({
             })),
         );
       }
+      // Display-only percent formatting (user, 2026-11-28): the
+      // temperature value itself stays a plain 0–100 number (the
+      // calculation, the threshold lines and the settings inputs are
+      // untouched) — only how the right axis reads changes: the tick
+      // marks show whole percents ("0%", "25%", …, "100%") via
+      // tickmarksFormatter, while the latest-value tag keeps two
+      // decimals ("42.85%") via formatter.
+      //
+      // This format MUST ride on EVERY series sharing the "right"
+      // scale, the whitespace spacer included: the library takes a
+      // price scale's formatter from the lowest-z-order source on
+      // that scale (the spacer, added first), so the previous build —
+      // which set the % formatter only on the temperature line —
+      // rendered the axis and the last-value tag with the spacer's
+      // default price format instead (100.00 / 42.85, no % anywhere).
+      const thermoPriceFormat = {
+        type: "custom" as const,
+        minMove: 0.01,
+        formatter: (v: number) => `${v.toFixed(2)}%`,
+        tickmarksFormatter: (prices: number[]) =>
+          prices.map((v) => `${Math.round(v)}%`),
+      };
       // Thermometer chart series. First a whitespace spacer carrying
       // every candle time (the temperature line itself starts later,
       // after its warm-up): this chart's time scale then holds exactly
@@ -960,6 +1684,7 @@ function ChartView({
           priceLineVisible: false,
           lastValueVisible: false,
           crosshairMarkerVisible: false,
+          priceFormat: thermoPriceFormat,
         }),
       ).setData(data.candles.map((c) => ({ time: toChartTime(c.time) })));
       // The composite temperature line in the Pine gradient colors
@@ -981,21 +1706,50 @@ function ChartView({
           priceLineVisible: false,
           lastValueVisible: true,
           crosshairMarkerVisible: true,
+          // Same shared percent format as the spacer above (see
+          // thermoPriceFormat): integer-% tick marks, 2-decimal
+          // latest-value tag.
+          priceFormat: thermoPriceFormat,
           autoscaleInfoProvider: () => ({
             priceRange: { minValue: 0, maxValue: 100 },
           }),
         }),
       );
       thermoSeriesRef.current = thermoSeries;
-      thermoSeries.setData(
-        data.thermo
-          .filter((t) => t.value != null)
-          .map((t) => ({
-            time: toChartTime(t.time),
-            value: t.value as number,
-            color: tempColor(t.value as number),
-          })),
-      );
+      const thermoPoints = data.thermo
+        .filter((t) => t.value != null)
+        .map((t) => ({
+          time: toChartTime(t.time),
+          value: t.value as number,
+          color: tempColor(t.value as number),
+        }));
+      thermoSeries.setData(thermoPoints);
+      // Latest-value connector line (user, 2026-11-28: 我想要一条跟
+      // 日K线一样的红色虚线，让温度计连接到标签上最新走势；最新的
+      // 什么颜色的标签，那就用什么样的虚线）: the temperature
+      // curve's last point used to stop short of its right-axis
+      // last-value tag, leaving the two visually disconnected. Draw a
+      // dashed price line at the latest temperature — the same style
+      // as the candle series' built-in last-price line (1px dashed,
+      // the library default the day-K line uses) — running from the
+      // curve's end across to the tag. Its color is the latest
+      // point's own gradient color, which is exactly the color the
+      // library paints the last-value tag with, so line and tag
+      // always match and both shift together when the temperature
+      // moves to another band. No axis label of its own: the tag
+      // already reads the value. The candle chart's own last-price
+      // line is untouched.
+      const latestThermo = thermoPoints[thermoPoints.length - 1];
+      if (latestThermo) {
+        thermoSeries.createPriceLine({
+          price: latestThermo.value,
+          color: tempColor(latestThermo.value),
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: false,
+          title: "",
+        });
+      }
       // Threshold lines as price lines on the temperature series:
       // dotted, 1px, no axis label (the 0–100 axis already reads
       // clearly), colored with the temperature gradient's own ends
@@ -1086,8 +1840,16 @@ function ChartView({
         <div
           ref={candleElRef}
           className="absolute inset-0"
-          style={{ left: CHART_AXIS_WIDTH }}
+          style={{ left: CHART_AXIS_WIDTH, touchAction: "none" }}
           aria-label="K线图表"
+        />
+        {/* Crosshair value tag over the right axis (light yellow,
+            dashed border), driven by the mount effect's handler. */}
+        <div
+          ref={candleTagRef}
+          aria-hidden="true"
+          className="num pointer-events-none absolute right-0 z-20 flex items-center justify-center whitespace-nowrap"
+          style={crosshairTagStyle}
         />
       </div>
       {/* Thermometer chart: FIXED height, the same as the 今日分时
@@ -1115,8 +1877,14 @@ function ChartView({
         <div
           ref={thermoElRef}
           className="absolute inset-0"
-          style={{ left: CHART_AXIS_WIDTH }}
+          style={{ left: CHART_AXIS_WIDTH, touchAction: "none" }}
           aria-label="温度计图表"
+        />
+        <div
+          ref={thermoTagRef}
+          aria-hidden="true"
+          className="num pointer-events-none absolute right-0 z-20 flex items-center justify-center whitespace-nowrap"
+          style={crosshairTagStyle}
         />
         <div
           className="pointer-events-none absolute top-1/2 z-10 flex -translate-y-1/2 justify-center"
@@ -1172,6 +1940,16 @@ function ChartView({
 function IntradayPanel({ data }: { data: ChartData }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
+  // Live price-series handle for the crosshair tag's coordinate
+  // conversion (the series is recreated by the data effect), and the
+  // HTML crosshair value tag itself (light yellow, dashed border —
+  // same treatment as the candle / thermometer charts).
+  const priceSeriesRef = useRef<ISeriesApi<SeriesType> | null>(null);
+  const tagRef = useRef<HTMLDivElement>(null);
+  // Point count of the line series (session minutes + whitespace
+  // padding), published by the data effect for the mount effect's
+  // manual drag clamp (see attachClampedDrag).
+  const pointCountRef = useRef(0);
   // Pixel positions of the extreme-return labels, computed from the chart's
   // own coordinate conversion and rendered as HTML overlays (highest above
   // its dot, lowest below its dot).
@@ -1202,6 +1980,22 @@ function IntradayPanel({ data }: { data: ChartData }) {
         vertLines: { color: "#1e2530" },
         horzLines: { color: "#1e2530" },
       },
+      // Native crosshair price label off — the HTML tag renders it
+      // instead (light yellow, dashed border), like the charts below.
+      crosshair: { horzLine: { labelVisible: false } },
+      // Drag scrolling is manual, clamped before every set, exactly
+      // like the candle / thermometer pair below (see
+      // attachClampedDrag): the library's gesture-anchored drag
+      // could not be clamped mid-drag and overshot past the
+      // half-blank limit until the finger lifted. The user asked for
+      // the same guarantee here （全天时分图也是一样的效果）.
+      // Wheel scrolling stays with the library.
+      handleScroll: {
+        mouseWheel: true,
+        pressedMouseMove: false,
+        horzTouchDrag: false,
+        vertTouchDrag: false,
+      },
       rightPriceScale: {
         borderColor: "#2a2e39",
         // Fixed axis width shared with the candle chart below, so the
@@ -1223,12 +2017,45 @@ function IntradayPanel({ data }: { data: ChartData }) {
       },
     });
     chartRef.current = chart;
+    const onTag = makeCrosshairTagHandler(
+      chart,
+      () => priceSeriesRef.current,
+      () => tagRef.current,
+    );
+    chart.subscribeCrosshairMove(onTag);
+    // Manual clamped drag (see attachClampedDrag), with the same
+    // touch long-press tracking stand-down as the pair charts: a
+    // crosshair-move event with a time while the touch is held
+    // still means tracking mode, and the wiring does not scroll
+    // that gesture.
+    let touchCrosshairSeen = false;
+    const noteCrosshair = (param: MouseEventParams<Time>) => {
+      if (param.time !== undefined) touchCrosshairSeen = true;
+    };
+    chart.subscribeCrosshairMove(noteCrosshair);
+    const detachDrag = attachClampedDrag(el, {
+      getRange: () => chart.timeScale().getVisibleLogicalRange(),
+      setRange: (range) => chart.timeScale().setVisibleLogicalRange(range),
+      getBarCount: () => pointCountRef.current,
+      getPlotWidth: () => chart.timeScale().width(),
+      // This panel's own time axis is visible: drags starting on it
+      // belong to the library's axis scaling.
+      bottomStripPx: 26,
+      onGestureStart: () => {
+        touchCrosshairSeen = false;
+      },
+      shouldScroll: (pointerType) =>
+        pointerType === "mouse" || !touchCrosshairSeen,
+    });
     const ro = new ResizeObserver(() => {
       chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
     });
     ro.observe(el);
     return () => {
       ro.disconnect();
+      detachDrag();
+      chart.unsubscribeCrosshairMove(noteCrosshair);
+      chart.unsubscribeCrosshairMove(onTag);
       chart.remove();
       chartRef.current = null;
     };
@@ -1276,6 +2103,7 @@ function IntradayPanel({ data }: { data: ChartData }) {
           : {}),
     });
     created.push(priceSeries);
+    priceSeriesRef.current = priceSeries;
     // Leave headroom above the peak and below the trough so the extreme
     // return labels are not clipped by the panel edges. The top band is
     // ~42px (not the old flat 14%): the period-controls overlay
@@ -1328,6 +2156,27 @@ function IntradayPanel({ data }: { data: ChartData }) {
       linePoints.sort((a, b) => (a.time as number) - (b.time as number));
     }
     priceSeries.setData(linePoints);
+    pointCountRef.current = linePoints.length;
+    // Latest-value connector line (user, 2026-11-28: 全天时图也是要
+    // 一样效果）: same treatment the thermometer just got — a dashed
+    // price line at the latest intraday value, running from the
+    // curve's last point across to the right-axis last-value tag, so
+    // the two no longer sit visually disconnected. The tag's color is
+    // this series' own line color (the library paints the last-value
+    // tag with it), so the dashed line takes the same #4f8ff7 and
+    // line and tag always match. No axis label of its own: the tag
+    // already reads the value. The 0% dotted baseline and the average
+    // line below are untouched.
+    if (lastPoint) {
+      priceSeries.createPriceLine({
+        price: toVal(lastPoint.price),
+        color: "#4f8ff7",
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: false,
+        title: "",
+      });
+    }
     if (data.intraday.some((p) => p.avgPrice != null)) {
       const avgSeries = chart.addSeries(LineSeries, {
         color: "#ffb74d",
@@ -1507,6 +2356,7 @@ function IntradayPanel({ data }: { data: ChartData }) {
     }
     return () => {
       if (raf) cancelAnimationFrame(raf);
+      priceSeriesRef.current = null;
       if (placeLabels) {
         chart.timeScale().unsubscribeVisibleLogicalRangeChange(placeLabels);
       }
@@ -1545,7 +2395,20 @@ function IntradayPanel({ data }: { data: ChartData }) {
       className="absolute inset-y-0 right-0"
       style={{ left: CHART_AXIS_WIDTH }}
     >
-      <div ref={containerRef} className="absolute inset-0" aria-label="今日分时收益率图" />
+      <div
+        ref={containerRef}
+        className="absolute inset-0"
+        style={{ touchAction: "none" }}
+        aria-label="今日分时收益率图"
+      />
+      {/* Crosshair value tag over the right axis (light yellow,
+          dashed border), driven by the mount effect's handler. */}
+      <div
+        ref={tagRef}
+        aria-hidden="true"
+        className="num pointer-events-none absolute right-0 z-20 flex items-center justify-center whitespace-nowrap"
+        style={crosshairTagStyle}
+      />
       {extremeLabels.hi && (
         <span
           className="num pointer-events-none absolute z-10 -translate-y-1/2 whitespace-nowrap rounded bg-[#131722]/85 px-1 text-[11px] font-semibold"
@@ -2200,7 +3063,7 @@ export function App() {
       setAddError(
         e instanceof Error && e.message
           ? e.message
-          : "添加失败，请检查代码格式（示例：00700.HK、TSLA.US）",
+          : "添加失败，请检查代码格式（示例：1810.HK、TSLA.US）",
       ),
   });
   const removeMut = useMutation({
@@ -2524,7 +3387,7 @@ export function App() {
   const submitAdd = () => {
     const v = addInput.trim();
     if (!v) {
-      setAddError("先输入股票代码，如 00700.HK 或 TSLA");
+      setAddError("先输入股票代码，如 1810.HK 或 TSLA");
       return;
     }
     setAddError(null);
@@ -2626,10 +3489,28 @@ export function App() {
                     and the fixed-column alignment — never changes. */}
                 {item.temp != null && (
                   <span
-                    className="num shrink-0 text-[10px] font-medium leading-[14px]"
+                    className="num inline-flex shrink-0 items-center gap-[2px] text-[10px] font-medium leading-[14px]"
                     style={{ color: tempColor(item.temp) }}
                   >
-                    温{item.temp.toFixed(1)}
+                    {/* Thermometer icon + percent value (user,
+                        2026-11-28): replaces the old 「温」 prefix. The
+                        icon is drawn in currentColor, so it takes the
+                        same gradient color as the number; its 12px
+                        height fits inside the existing 14px line, so
+                        the row height never changes. */}
+                    <svg
+                      aria-hidden="true"
+                      viewBox="0 0 24 24"
+                      className="h-[12px] w-[9px] shrink-0"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth={2.4}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="M14 4v10.54a4 4 0 1 1-4 0V4a2 2 0 0 1 4 0Z" />
+                    </svg>
+                    {item.temp.toFixed(2)}%
                   </span>
                 )}
               </span>

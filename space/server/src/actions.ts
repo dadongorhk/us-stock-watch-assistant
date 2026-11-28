@@ -136,6 +136,41 @@ async function candleCacheInfo(
   return { count: row.count, lastTs: row.lastTs };
 }
 
+interface CandleCacheRange {
+  count: number;
+  firstTs: number;
+  lastTs: number;
+}
+
+/** Full stored range (count + earliest/latest ts) for a symbol/period. */
+async function candleCacheRange(
+  ctx: Ctx,
+  symbol: string,
+  period: string,
+): Promise<CandleCacheRange | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select({
+      count: sql<number>`count(*)`,
+      firstTs: sql<number | null>`min(${schema.candles.ts})`,
+      lastTs: sql<number | null>`max(${schema.candles.ts})`,
+    })
+    .from(schema.candles)
+    .where(
+      and(eq(schema.candles.symbol, symbol), eq(schema.candles.period, period)),
+    );
+  const row = rows[0];
+  if (!row || row.count === 0 || row.firstTs == null || row.lastTs == null) {
+    return null;
+  }
+  return { count: row.count, firstTs: row.firstTs, lastTs: row.lastTs };
+}
+
+/** UTC calendar date (YYYY-MM-DD) of a unix-second timestamp. */
+function isoDateOfTs(ts: number): string {
+  return new Date(ts * 1000).toISOString().slice(0, 10);
+}
+
 /** Normalize a user-typed symbol to canonical ticker.region form. */
 function normalizeSymbol(raw: string): string | null {
   const s = raw.trim().toUpperCase().replace(/\s+/g, "");
@@ -201,7 +236,7 @@ const SYSTEM_WATCHLIST_GROUPS = new Set([
 //   first (payload order), then members that exist only in the
 //   space (manual adds) in their stored relative order. The direct
 //   HTTP watchlist must never feed a sync: its array order differs
-//   from the app's display order (a different first symbol) and its
+//   from the app's display order (PLTR first vs QQQ first) and its
 //   payload carries no field that reproduces the app order
 //   (verified by a full field-by-field dump — see DATA-PLAN), which
 //   is why the direct sync path (syncDirect) is disabled and
@@ -503,8 +538,8 @@ function syncTaskMessage(): string {
     ...cryptoQuoteSteps("ETHUSD.HAS.US"),
     "",
     "6. 调用 ingestMarketData，参数格式：",
-    '{"watchlistGroups":[{"name":"主要持仓","symbols":["AAPL.US","MSFT.US"]},{"name":"观察持仓","symbols":["BTCUSD.HAS.US","ETHUSD.HAS.US"]}],"quotes":[...],"statics":[...],"note":"自选同步（仅主要持仓/观察持仓）"}',
-    "quotes/statics 的字段格式与报价刷新任务相同（last_done→lastDone 等映射照旧；美股 quote 的 pre_market/post_market 子对象也要带上：pre_market.last_done→preLastDone、pre_market.timestamp→preTs、post_market.last_done→postLastDone、post_market.timestamp→postTs，均为 unix 秒，子对象缺失时填 null；若 quote 带夜盘子对象（over_night_quote / over_night / overnight），其 last_done→nightLastDone、timestamp→nightTs 一并带上）。watchlistGroups 只传「主要持仓」和「观察持仓」这两组，分组名一个字都不要改。每组的 symbols 必须逐字复制该组 securities 数组的原始顺序和完整成员：不许按代码字母排序、不许按行情顺序重排、不许把新加入的股票挪到最前面——服务端按全镜像存顺序：主要持仓的存储顺序会被你传的顺序整体替换（包括已在空间里的老成员重排），观察持仓则把你传的成员按你的顺序排在前面、空间里手动添加的股票保留在后面。MCP 通道返回的顺序与长桥 App 显示顺序一致，所以必须逐字复制原始顺序，传错顺序空间里的顺序就是错的。调用 ingestMarketData 之前，对照原始 watchlist 输出复核一遍每组的第一只和最后一只是否一致（举例：如果接口返回的顺序是 A.US、B.US、C.US，写入时就必须是 A.US、B.US、C.US；成员与顺序都以这次接口返回为准，这个例子只用来帮你发现顺序被改动的情况——如果你准备写入的列表里 C.US 跑到了第一位，就是顺序被改动了，必须按 securities 原始顺序重排后再写入）。同一只股票同时在两组里时，两组都要带上它，不要因为它已在前一组出现就从后一组删掉。两个分组都要完整传：少传一组，服务端会保留那组现有的成员不动（主要持仓以长桥为准、整体替换；观察持仓只增不减——服务端会把长桥的成员并入空间里已有的观察持仓，空间里手动添加的股票不会被同步删掉），但报价就刷新不到缺失的那组了。",
+    '{"watchlistGroups":[{"name":"主要持仓","symbols":["QQQ.US","PLTR.US"]},{"name":"观察持仓","symbols":["BTCUSD.HAS.US","ETHUSD.HAS.US"]}],"quotes":[...],"statics":[...],"note":"自选同步（仅主要持仓/观察持仓）"}',
+    "quotes/statics 的字段格式与报价刷新任务相同（last_done→lastDone 等映射照旧；美股 quote 的 pre_market/post_market 子对象也要带上：pre_market.last_done→preLastDone、pre_market.timestamp→preTs、post_market.last_done→postLastDone、post_market.timestamp→postTs，均为 unix 秒，子对象缺失时填 null；若 quote 带夜盘子对象（over_night_quote / over_night / overnight），其 last_done→nightLastDone、timestamp→nightTs 一并带上）。watchlistGroups 只传「主要持仓」和「观察持仓」这两组，分组名一个字都不要改。每组的 symbols 必须逐字复制该组 securities 数组的原始顺序和完整成员：不许按代码字母排序、不许按行情顺序重排、不许把新加入的股票挪到最前面——服务端按全镜像存顺序：主要持仓的存储顺序会被你传的顺序整体替换（包括已在空间里的老成员重排），观察持仓则把你传的成员按你的顺序排在前面、空间里手动添加的股票保留在后面。MCP 通道返回的顺序与长桥 App 显示顺序一致，所以必须逐字复制原始顺序，传错顺序空间里的顺序就是错的。调用 ingestMarketData 之前，对照原始 watchlist 输出复核一遍每组的第一只和最后一只是否一致（举例：2026-11-27 15:54 实测主要持仓顺序为 QQQ.US、PLTR.US、CRCL.US、TSLA.US、RKLB.US、NVDA.US、GOOGL.US、NOK.US、MRAAY.US，村田制作所 MRAAY.US 在最后第 9 位；成员与顺序都以这次接口返回为准，这个例子只用来帮你发现顺序被改动的情况——如果你的列表里 MRAAY.US 跑到了第一位，就是顺序被改动了，必须按 securities 原始顺序重排后再写入）。同一只股票同时在两组里时，两组都要带上它，不要因为它已在前一组出现就从后一组删掉。两个分组都要完整传：少传一组，服务端会保留那组现有的成员不动（主要持仓以长桥为准、整体替换；观察持仓只增不减——服务端会把长桥的成员并入空间里已有的观察持仓，空间里手动添加的股票不会被同步删掉），但报价就刷新不到缺失的那组了。",
     "7. 无论你判断两个分组的成员和之前相比有没有变化，都必须调用第 6 步的 ingestMarketData 把这次读到的两个分组完整写入——界面和服务端靠这次写入确认同步真正生效（写入时间会被记录并与本次同步的开始时间比对）；只读不写、或中途放弃不写，都会被如实判定为同步失败，用户会看到红色的同步失败提示。如果 watchlist 调用报错、返回为空、或两个分组都找不到，先原样重试一次 watchlist 调用；重试后仍失败就直接结束，不要编造分组数据写入，也不要假装同步成功。",
   ].join("\n");
 }
@@ -517,7 +552,7 @@ async function ensureSeeded(ctx: Ctx) {
     .where(eq(schema.meta.key, "seeded"))
     .limit(1);
   if (flag.length > 0) return;
-  const seeds = ["AAPL.US", "MSFT.US"];
+  const seeds = ["QQQ.US", "SPY.US", "PLTR.US"];
   for (let i = 0; i < seeds.length; i++) {
     const symbol = seeds[i];
     if (!symbol) continue;
@@ -563,6 +598,25 @@ const quoteOut = z.object({
 const okResponse = z.object({
   ok: z.literal(true),
   taskId: z.string().nullable(),
+});
+
+// Per-symbol report of the backfillHistory action (hoisted + annotated
+// so the handler's `ok: true` keeps its literal type).
+const backfillResponse = z.object({
+  ok: z.literal(true),
+  targetStart: z.string(),
+  results: z.array(
+    z.object({
+      symbol: z.string(),
+      dayFirst: z.string().nullable(),
+      dayCount: z.number(),
+      dayAdded: z.number(),
+      weekFirst: z.string().nullable(),
+      weekCount: z.number(),
+      weekAdded: z.number(),
+      error: z.string().nullable(),
+    }),
+  ),
 });
 
 const ingestRequest = z.object({
@@ -1883,6 +1937,106 @@ function round2(v: number | null): number | null {
 // and saveBundle full-mirrors that payload's order. Do not re-add a
 // direct sync path here.
 
+// ---------------------------------------------------------------------------
+// ~5-year history backfill (user, 2026-11-28: 帮我拉取近5年的数据）.
+// BACKFILL_SPAN_SEC is the target history depth: a symbol's stored day
+// candles should reach back this far (≈ late Nov 2021 at the time of
+// the original backfill; the window slides forward with time and
+// anything already stored is never removed — refreshes only append).
+// ---------------------------------------------------------------------------
+
+const BACKFILL_SPAN_SEC = 1827 * 24 * 3600;
+
+/**
+ * Extend one symbol/period's stored candles back to startTs when they
+ * do not already reach it (3 days of slack for the first bar's
+ * time-of-day / weekend alignment); returns how many bars the fetch
+ * produced. Merges through saveBundle's timestamp upsert, so existing
+ * rows are kept exactly as they are. Routes by symbol like every other
+ * refresh: Coinbase for the crypto symbols, the Longbridge direct
+ * channel for the rest — both handlers fetch the range
+ * [startTs, earliest cached candle) in their range mode.
+ */
+async function backfillSymbolPeriod(
+  ctx: Ctx,
+  symbol: string,
+  period: ChartPeriod,
+  startTs: number,
+): Promise<number> {
+  const range = await candleCacheRange(ctx, symbol, period);
+  if (range && range.firstTs <= startTs + 3 * 24 * 3600) return 0;
+  let points:
+    | {
+        ts: number;
+        open: number;
+        high: number;
+        low: number;
+        close: number;
+        volume: number;
+        turnover: number;
+      }[]
+    | undefined;
+  if (isCryptoSymbol(symbol)) {
+    const info = CRYPTO_PRODUCTS[symbol];
+    if (!info) return 0;
+    const bundle = await ctx.executePrivileged(Privileged.fetchCoinbaseBundle, {
+      product: info.product,
+      mode: "chart",
+      period,
+      lastCandleTs: null,
+      firstCandleTs: range?.firstTs ?? null,
+      backfillStartTs: startTs,
+    });
+    points = bundle.candles;
+  } else {
+    const bundle = await ctx.executePrivileged(
+      Privileged.fetchLongbridgeBundle,
+      {
+        mode: "chart",
+        symbol,
+        period,
+        lastCandleTs: null,
+        firstCandleTs: range?.firstTs ?? null,
+        backfillStartTs: startTs,
+      },
+    );
+    points = bundle.candles;
+  }
+  if (points && points.length > 0) {
+    await saveBundle(ctx, {
+      candles: { symbol, period, points },
+      note: `近5年历史回补 ${symbol} ${period}`,
+    });
+    return points.length;
+  }
+  return 0;
+}
+
+/**
+ * Best-effort history completion behind a normal chart refresh: if the
+ * symbol's stored candles do not yet reach the ~5-year target (the
+ * one-time backfill was interrupted, or the symbol predates it), extend
+ * them now. Once the history reaches the target this is a single range
+ * query per refresh. A failure is swallowed — the refresh itself has
+ * already succeeded, and the next chart open retries the extension.
+ */
+async function selfHealHistory(
+  ctx: Ctx,
+  symbol: string,
+  period: ChartPeriod,
+): Promise<void> {
+  try {
+    await backfillSymbolPeriod(
+      ctx,
+      symbol,
+      period,
+      Math.floor(Date.now() / 1000) - BACKFILL_SPAN_SEC,
+    );
+  } catch {
+    // opportunistic — never fail a refresh over history completion
+  }
+}
+
 export const Actions = {
   getOverview: defineAction({
     description:
@@ -2436,7 +2590,7 @@ export const Actions = {
 
   addWatchItem: defineAction({
     description:
-      "Adds a symbol to the watchlist (accepts forms like 00700.HK, TSLA, 600519) and starts a data refresh for it. New stocks land in the 观察持仓 group by default (the user's rule): the row's primary group is 观察持仓 and a 观察持仓 membership is recorded, which Longbridge syncs never remove (that group syncs union-only). Adding a symbol that is already on the list just makes sure it is also a member of 观察持仓.",
+      "Adds a symbol to the watchlist (accepts forms like 1810.HK, 00700.HK, TSLA, 600519) and starts a data refresh for it. New stocks land in the 观察持仓 group by default (the user's rule): the row's primary group is 观察持仓 and a 观察持仓 membership is recorded, which Longbridge syncs never remove (that group syncs union-only). Adding a symbol that is already on the list just makes sure it is also a member of 观察持仓.",
     request: z.object({ symbol: z.string().trim().min(1).max(20) }),
     response: z.object({
       ok: z.literal(true),
@@ -2448,7 +2602,7 @@ export const Actions = {
     async handler(ctx, args): Promise<z.infer<typeof okResponse> & { id: number; symbol: string }> {
       const symbol = normalizeSymbol(args.symbol);
       if (!symbol) {
-        throw new Error("代码格式无法识别，请用 00700.HK、TSLA.US、600519.SH 这样的格式");
+        throw new Error("代码格式无法识别，请用 1810.HK、TSLA.US、600519.SH 这样的格式");
       }
       const db = ctx.db<typeof schema>();
       const maxRow = await db
@@ -2587,7 +2741,7 @@ export const Actions = {
 
   rewritePrimaryGroupOrder: defineAction({
     description:
-      "One-time data correction: rewrites the stored display order of the 主要持仓 group to the given symbol order — the Longbridge app's display order — after a full-mirror sync wrote the direct HTTP API's different array order into the stored data. Sets the group's membership sortOrder to 0..n-1 in the given order and re-seats the matching watch_items rows into the same relative order inside the sortOrder slots they already occupy, so no other row moves. Membership itself, the 观察持仓 group, and all market data are untouched; symbols in the list that are not members are ignored, and members missing from the list keep their relative order after the listed ones. Idempotent.",
+      "One-time data correction (2026-11-27): rewrites the stored display order of the 主要持仓 group to the given symbol order — the Longbridge APP's display order (QQQ, PLTR, CRCL, TSLA, RKLB, NVDA, GOOGL, NOK, MRAAY) — after a full-mirror sync wrote the direct HTTP API's different array order (PLTR first) into the stored data. Sets the group's membership sortOrder to 0..n-1 in the given order and re-seats the matching watch_items rows into the same relative order inside the sortOrder slots they already occupy, so no other row moves. Membership itself, the 观察持仓 group, and all market data are untouched; symbols in the list that are not members are ignored, and members missing from the list keep their relative order after the listed ones. Idempotent.",
     request: z.object({
       symbols: z.array(z.string().min(1).max(32)).min(1).max(60),
     }),
@@ -2723,6 +2877,7 @@ export const Actions = {
         } catch {
           throw new Error("Coinbase 行情拉取失败，请稍后再试");
         }
+        await selfHealHistory(ctx, args.symbol, args.period);
         return { ok: true, taskId: null };
       }
       const cache = await candleCacheInfo(ctx, args.symbol, args.period);
@@ -2730,6 +2885,7 @@ export const Actions = {
         try {
           await fetchDirectChart(ctx, args.symbol, args.period, cache);
           await recordDirectSuccess(ctx);
+          await selfHealHistory(ctx, args.symbol, args.period);
           return { ok: true, taskId: null };
         } catch {
           await recordDirectFailure(ctx);
@@ -2896,5 +3052,72 @@ export const Actions = {
     request: ingestRequest,
     response: ingestResponse,
     handler: async (ctx, args) => saveBundle(ctx, args),
+  }),
+
+  backfillHistory: defineAction({
+    description:
+      "One-time ~5-year history backfill (user, 2026-11-28: 帮我拉取近5年的数据）: for every watchlist symbol, extends the stored day candles back to late November 2021 (US stocks ≈1260 trading days, BTC/ETH ≈1830 calendar days) and the week candles over the same span, merging by timestamp through the shared save path — existing rows are never deleted, overlaps upsert identical values. US stocks fetch through the Longbridge direct channel's history-by-date endpoint; BTC/ETH (and any Coinbase-routed symbol) through Coinbase. A symbol whose stored history already reaches the target start is skipped, so re-running is a no-op report. Intraday points are untouched. Returns a per-symbol report: earliest stored day/week candle date and total counts after the backfill, plus how many bars this run added.",
+    request: z.object({}),
+    response: backfillResponse,
+    privileged: [Privileged.fetchCoinbaseBundle, Privileged.fetchLongbridgeBundle],
+    async handler(ctx): Promise<z.infer<typeof backfillResponse>> {
+      await ensureSeeded(ctx);
+      const nowSec = Math.floor(Date.now() / 1000);
+      // ~5 years back from today (2026-11-28) lands at 2021-11-27; the
+      // first trading day on/after it is what each source returns.
+      const startTs = nowSec - BACKFILL_SPAN_SEC;
+      const symbols = await watchSymbols(ctx);
+      const results: z.infer<typeof backfillResponse>["results"] = [];
+      for (const symbol of symbols) {
+        const r: z.infer<typeof backfillResponse>["results"][number] = {
+          symbol,
+          dayFirst: null,
+          dayCount: 0,
+          dayAdded: 0,
+          weekFirst: null,
+          weekCount: 0,
+          weekAdded: 0,
+          error: null,
+        };
+        try {
+          for (const period of ["day", "week"] as const) {
+            const added = await backfillSymbolPeriod(ctx, symbol, period, startTs);
+            if (period === "day") r.dayAdded = added;
+            else r.weekAdded = added;
+            const range = await candleCacheRange(ctx, symbol, period);
+            if (range) {
+              if (period === "day") {
+                r.dayCount = range.count;
+                r.dayFirst = isoDateOfTs(range.firstTs);
+              } else {
+                r.weekCount = range.count;
+                r.weekFirst = isoDateOfTs(range.firstTs);
+              }
+            }
+          }
+        } catch (e) {
+          r.error =
+            e instanceof Error ? e.message.slice(0, 200) : "回补失败";
+          // Still report whatever is stored (an earlier period of this
+          // same symbol may have landed before the failure).
+          try {
+            const dayRange = await candleCacheRange(ctx, symbol, "day");
+            if (dayRange) {
+              r.dayCount = dayRange.count;
+              r.dayFirst = isoDateOfTs(dayRange.firstTs);
+            }
+            const weekRange = await candleCacheRange(ctx, symbol, "week");
+            if (weekRange) {
+              r.weekCount = weekRange.count;
+              r.weekFirst = isoDateOfTs(weekRange.firstTs);
+            }
+          } catch {
+            // keep the partial report as-is
+          }
+        }
+        results.push(r);
+      }
+      return { ok: true as const, targetStart: isoDateOfTs(startTs), results };
+    },
   }),
 } satisfies ActionsModule;

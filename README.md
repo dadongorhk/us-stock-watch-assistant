@@ -49,9 +49,9 @@ included in this repository. The two synced watchlist group names are the
 `PRIMARY_SYNC_GROUP` / `WATCH_SYNC_GROUP` constants in
 `space/server/src/actions.ts`; change them to your own group names.
 
-All market data in this repository is schema and example data only; the
-author's watchlist composition, account identifiers and credentials have been
-removed (see the sanitisation notes in the release history).
+No market-data database is included in this repository — code, schema and
+fictional example payloads only. The author's account identifiers and
+credentials have been removed.
 
 ## License
 

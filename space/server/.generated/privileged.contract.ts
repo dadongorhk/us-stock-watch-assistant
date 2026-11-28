@@ -11,6 +11,14 @@ export const Privileged = definePrivilegedContracts({
       mode: z.enum(["quote", "chart", "intraday"]),
       period: z.enum(["day", "week"]).optional(),
       lastCandleTs: z.number().int().nullable().optional(),
+      // Backfill range mode (chart mode, user 2026-11-28: 拉取近5年数据）:
+      // when backfillStartTs is set, fetch the candles in
+      // [backfillStartTs, firstCandleTs) — the history OLDER than the
+      // earliest cached candle — instead of the incremental/full pull.
+      // firstCandleTs null means the cache is empty and the range runs
+      // up to now (a fresh symbol's full ~5-year pull).
+      firstCandleTs: z.number().int().nullable().optional(),
+      backfillStartTs: z.number().int().optional(),
     }),
     response: z.object({
       quote: z.object({
@@ -34,7 +42,7 @@ export const Privileged = definePrivilegedContracts({
             turnover: z.number(),
           }),
         )
-        .max(600)
+        .max(2000)
         .optional(),
       intraday: z
         .object({
@@ -87,6 +95,14 @@ export const Privileged = definePrivilegedContracts({
       symbol: z.string().min(1).max(20).optional(),
       period: z.enum(["day", "week"]).optional(),
       lastCandleTs: z.number().int().nullable().optional(),
+      // Backfill range mode (chart mode, user 2026-11-28: 拉取近5年数据）:
+      // when backfillStartTs is set, page history-by-date over
+      // [backfillStartTs, firstCandleTs) — the history OLDER than the
+      // earliest cached candle — and return only those candles (no
+      // quote, no intraday). firstCandleTs null = empty cache, range
+      // runs up to now.
+      firstCandleTs: z.number().int().nullable().optional(),
+      backfillStartTs: z.number().int().optional(),
     }),
     response: z.object({
       quotes: z
@@ -157,7 +173,7 @@ export const Privileged = definePrivilegedContracts({
             turnover: z.number(),
           }),
         )
-        .max(1100)
+        .max(1600)
         .optional(),
       intraday: z
         .object({

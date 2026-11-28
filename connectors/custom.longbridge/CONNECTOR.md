@@ -58,7 +58,7 @@ python3 ~/workspace/custom-connectors/custom.longbridge/bin/client.py call-tool 
 
 - Results come back as JSON text inside `content[0].text`. Parse that text as JSON to read the records.
 
-- Symbols use the canonical `ticker.region` form such as `00700.HK` or `TSLA.US`. A zero padded code such as `00700.HK` returns an empty record instead of an error, so strip leading zeros first.
+- Symbols use the canonical `ticker.region` form such as `1810.HK` or `TSLA.US`. A zero padded code such as `00700.HK` returns an empty record instead of an error, so strip leading zeros first.
 
 ## Get realtime quotes
 
@@ -68,17 +68,17 @@ python3 ~/workspace/custom-connectors/custom.longbridge/bin/client.py call-tool 
 python3 ~/workspace/custom-connectors/custom.longbridge/bin/client.py call-tool --name quote --arguments-file ~/workspace/custom-connectors/custom.longbridge/calls/quote_holdings.json
 ```
 
-- The arguments file holds `{"symbols": ["00700.HK", "09888.HK"]}`. Verified live on 2026-11-27 during the Hong Kong morning session.
+- The arguments file holds `{"symbols": ["1810.HK", "9992.HK"]}`. Verified live on 2026-11-27 during the Hong Kong morning session.
 
 ## Get candlesticks
 
 - `candlesticks` reads the latest candlesticks for one symbol. It returns open, high, low, close, volume, turnover and timestamp per candle.
 
 ```text
-python3 ~/workspace/custom-connectors/custom.longbridge/bin/client.py call-tool --name candlesticks --arguments-file ~/workspace/custom-connectors/custom.longbridge/calls/candles_example.json
+python3 ~/workspace/custom-connectors/custom.longbridge/bin/client.py call-tool --name candlesticks --arguments-file ~/workspace/custom-connectors/custom.longbridge/calls/candles_1810.json
 ```
 
-- The arguments file holds `{"symbol": "00700.HK", "period": "day", "count": 5}`. The period accepts `1m`, `5m`, `15m`, `30m`, `60m`, `day`, `week`, `month` or `year`. The count caps at 1000. `forward_adjust` defaults to false and `trade_sessions` defaults to `all`.
+- The arguments file holds `{"symbol": "1810.HK", "period": "day", "count": 5}`. The period accepts `1m`, `5m`, `15m`, `30m`, `60m`, `day`, `week`, `month` or `year`. The count caps at 1000. `forward_adjust` defaults to false and `trade_sessions` defaults to `all`.
 
 - `history_candlesticks_by_offset` takes the same fields plus `forward` and a reference `time`. `history_candlesticks_by_date` takes `start` and `end` dates instead of `count`. Both are allowed and share the response shape, and neither has been run yet.
 
@@ -86,7 +86,7 @@ python3 ~/workspace/custom-connectors/custom.longbridge/bin/client.py call-tool 
 
 ## Get static info and watchlist
 
-- `static_info` reads names in three languages, exchange, currency, lot size and per share figures for one or more symbols. The arguments file holds `{"symbols": ["00700.HK", "09888.HK", "TSLA.US"]}`. Verified on 2026-11-27.
+- `static_info` reads names in three languages, exchange, currency, lot size and per share figures for one or more symbols. The arguments file holds `{"symbols": ["1810.HK", "9992.HK", "TSLA.US"]}`. Verified on 2026-11-27.
 
 - `watchlist` reads the user's Longbridge watchlist groups and their securities with watched prices. It takes no arguments beyond an optional filter. Verified on 2026-11-27.
 
