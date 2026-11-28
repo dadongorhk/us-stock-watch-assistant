@@ -1,0 +1,48 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1795747962144,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1795747962144,
+      "tag": "0002_market_data_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1795749530824,
+      "tag": "0003_fix_millisecond_candle_timestamps",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1795762950784,
+      "tag": "0004_watch_item_group_memberships",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1795781343825,
+      "tag": "0005_add_pre_post_market_quote_columns",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1795840172942,
+      "tag": "0006_add_overnight_quote_columns",
+      "breakpoints": true
+    }
+  ]
+}

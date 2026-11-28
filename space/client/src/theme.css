@@ -1,0 +1,85 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+}
+
+:root {
+  color-scheme: dark;
+  /* TradingView-style dark terminal, fixed in both system modes: this is a
+     charting surface, and the candle colors are calibrated for dark. */
+  --bg: #131722;
+  --surface: #1c2333;
+  --surface-alt: #171c29;
+  --text: #d1d4dc;
+  --dim: #787b86;
+  --border: #2a2e39;
+  --accent: #00b2a9;
+  --up: #f23645;
+  --down: #089981;
+  --radius: 8px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-alt);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #131722;
+    --surface: #1c2333;
+    --surface-alt: #171c29;
+    --text: #d1d4dc;
+    --dim: #787b86;
+    --border: #2a2e39;
+    --accent: #00b2a9;
+  }
+}
+
+/* Phone tap targets: at least 32px tall. */
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+}
+
+/* One-screen terminal sizing (fix for "手机端并没有改变", 2026-11-27):
+   the SDK root (.hatch-space-root) is designed for scrolling pages — its
+   min-height is calc(100dvh + var(--header-height) + bottom padding) with
+   matching padding-top/bottom, so a child sized h-dvh (100dvh) makes the
+   document taller than the visible viewport by exactly the shell chrome
+   height. In the audit sandbox --header-height is 0 and the layout fit
+   perfectly, but on the user's phone the shell sets it, so the whole page
+   still dragged by one header height and the watchlist bottom sat below
+   the fold. Pin the SDK root to exactly 100dvh and make it a column flex
+   box: its content box (viewport minus the shell's own header/bottom
+   insets, which the SDK padding already reserves) is then precisely the
+   visible area, and the App root (flex-1, min-h-0) fills it — zero page
+   scroll in every environment. The higher-specificity selector beats the
+   SDK rule regardless of stylesheet order. */
+div.hatch-space-root[data-hatch-space-root] {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  min-height: 100dvh;
+}
+
+.num {
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}

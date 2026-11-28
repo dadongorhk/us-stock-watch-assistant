@@ -1,0 +1,19 @@
+# runtime data — never publish
+*.db
+*.db-shm
+*.db-wal
+data/
+audits/
+.harness/
+.space-build*/
+.bun-cache/
+node_modules/
+dist/
+dist-cvm/
+.tsbuildinfo*
+
+# secrets & local connection material
+.env
+.env.*
+*connect*.txt
+*.muse-github-snapshot-sync.json

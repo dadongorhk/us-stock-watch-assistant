@@ -1,0 +1,8 @@
+{
+  "entry": "client/dist/index.html",
+  "managedCronJobs": [],
+  "name": "AI量化策略",
+  "platformVersion": 31,
+  "runtime": "typescript",
+  "slug": "chang-qiao-xing-qing-tu-biao"
+}
