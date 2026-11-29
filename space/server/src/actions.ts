@@ -1925,6 +1925,71 @@ function round2(v: number | null): number | null {
   return v == null ? null : Math.round(v * 100) / 100;
 }
 
+// ---------------------------------------------------------------------------
+// 截断实测 (truncation test) response for verifyThermoNoLookahead —
+// the hard numeric proof that the thermometer has no lookahead /
+// future function (user, 2026-11-29: 做截断实测：逐根比对验证无未来
+// 函数）. The action recomputes the thermometer over the stored day
+// candles truncated at several historical cutoffs and compares EVERY
+// bar at or before each cutoff against the full-history computation:
+// a causal indicator reproduces bit-identical values from a prefix,
+// any use of future data would shift the truncated values.
+// ---------------------------------------------------------------------------
+
+const thermoVerifyResponse = z.object({
+  symbol: z.string(),
+  totalBars: z.number(),
+  firstDate: z.string().nullable(),
+  lastDate: z.string().nullable(),
+  settingsLen: z.number(),
+  settingsLong: z.number(),
+  passed: z.boolean(),
+  totalCompared: z.number(),
+  totalDefined: z.number(),
+  totalMismatches: z.number(),
+  maxAbsDiff: z.number(),
+  maxAbsDiffSma: z.number(),
+  cutoffs: z.array(
+    z.object({
+      cutoffDate: z.string(),
+      barsUsed: z.number(),
+      comparedBars: z.number(),
+      definedBars: z.number(),
+      mismatches: z.number(),
+      maxAbsDiff: z.number(),
+      maxAbsDiffSma: z.number(),
+      cutoffFullValue: z.number().nullable(),
+      cutoffTruncValue: z.number().nullable(),
+      cutoffDiff: z.number().nullable(),
+      cutoffFullSma: z.number().nullable(),
+      cutoffTruncSma: z.number().nullable(),
+    }),
+  ),
+  anchor: z.object({
+    found: z.boolean(),
+    date: z.string(),
+    fullValue: z.number().nullable(),
+    truncValue: z.number().nullable(),
+    diff: z.number().nullable(),
+    fullSma: z.number().nullable(),
+    truncSma: z.number().nullable(),
+    expectedValue: z.number(),
+    expectedSma: z.number(),
+    diffToExpected: z.number().nullable(),
+    smaDiffToExpected: z.number().nullable(),
+  }),
+  detailLabel: z.string(),
+  detail: z.array(
+    z.object({
+      date: z.string(),
+      fullValue: z.number().nullable(),
+      truncValue: z.number().nullable(),
+      diff: z.number().nullable(),
+    }),
+  ),
+  testedAt: z.string(),
+});
+
 // NOTE: there is intentionally no direct-channel watchlist sync.
 // The direct HTTP watchlist's in-group array order is NOT the
 // Longbridge app's display order (verified live 2026-11-27 by dumping
@@ -2585,6 +2650,216 @@ export const Actions = {
           set: { value: JSON.stringify(args.settings) },
         });
       return { ok: true, settings: args.settings };
+    },
+  }),
+
+  verifyThermoNoLookahead: defineAction({
+    description:
+      "Truncation test proving the 温度计 thermometer has no lookahead (future function): recomputes it from the stored day candles truncated at several historical dates and compares every bar at or before each cutoff, bar by bar, against the full-history values, plus the 2026-11-27 TV calibration anchor (42.85 / SMA120 709.92). Read-only; fetches no new data.",
+    request: z.object({
+      symbol: z.string().trim().min(1).max(20).default("QQQ.US"),
+    }),
+    response: thermoVerifyResponse,
+    async handler(
+      ctx,
+      args,
+    ): Promise<z.infer<typeof thermoVerifyResponse>> {
+      const db = ctx.db<typeof schema>();
+      const symbol = args.symbol;
+      const rows = await db
+        .select()
+        .from(schema.candles)
+        .where(
+          and(
+            eq(schema.candles.symbol, symbol),
+            eq(schema.candles.period, "day"),
+          ),
+        )
+        .orderBy(asc(schema.candles.ts));
+      if (rows.length < 50) {
+        throw new Error(
+          `${symbol} 本地日 K 只有 ${rows.length} 根，不足以做截断实测（至少需要 50 根）。先打开它的日 K 图拉取数据后再试。`,
+        );
+      }
+      const settings = await loadThermoSettings(ctx);
+      const candles = rows.map((r) => ({
+        ts: r.ts,
+        open: r.open,
+        high: r.high,
+        low: r.low,
+        close: r.close,
+      }));
+      const n = candles.length;
+      const full = computeThermometer(candles, settings);
+
+      const ANCHOR_DATE = "2026-11-27";
+      const anchorIdx = candles.findIndex(
+        (c) => etDateOf(c.ts) === ANCHOR_DATE,
+      );
+
+      // Cutoffs: spread over the history, the anchor date, and the
+      // second-to-last bar. The last bar itself is excluded (truncating
+      // there is the full series by definition — no test value).
+      const idxSet = new Set<number>();
+      for (const f of [0.35, 0.5, 0.65, 0.8, 0.92]) {
+        const idx = Math.floor(n * f);
+        if (idx >= 50 && idx < n - 1) idxSet.add(idx);
+      }
+      if (anchorIdx >= 50 && anchorIdx < n - 1) idxSet.add(anchorIdx);
+      if (n >= 52) idxSet.add(n - 2);
+      const cutoffIdxs = [...idxSet].sort((a, b) => a - b);
+      if (cutoffIdxs.length === 0) cutoffIdxs.push(n - 2);
+
+      const EPS = 1e-9;
+      const cutoffs: z.infer<typeof thermoVerifyResponse>["cutoffs"] = [];
+      let totalCompared = 0;
+      let totalDefined = 0;
+      let totalMismatches = 0;
+      let globalMaxDiff = 0;
+      let globalMaxDiffSma = 0;
+
+      // Detail excerpt: the bars ending at the anchor cutoff when the
+      // anchor is one of the cutoffs, else at the last cutoff.
+      const detailIdx =
+        anchorIdx >= 0 && idxSet.has(anchorIdx)
+          ? anchorIdx
+          : (cutoffIdxs[cutoffIdxs.length - 1] ?? n - 2);
+      let detail: z.infer<typeof thermoVerifyResponse>["detail"] = [];
+      let anchorTruncValue: number | null = null;
+      let anchorTruncSma: number | null = null;
+
+      for (const idx of cutoffIdxs) {
+        const trunc = computeThermometer(
+          candles.slice(0, idx + 1),
+          settings,
+        );
+        let compared = 0;
+        let defined = 0;
+        let mismatches = 0;
+        let maxDiff = 0;
+        let maxDiffSma = 0;
+        for (let i = 0; i <= idx; i++) {
+          compared++;
+          const fv = full[i]?.value ?? null;
+          const tv = trunc[i]?.value ?? null;
+          const fs = full[i]?.sma ?? null;
+          const tsma = trunc[i]?.sma ?? null;
+          if (fv != null && tv != null) defined++;
+          let bad = false;
+          if ((fv == null) !== (tv == null)) bad = true;
+          if (fv != null && tv != null) {
+            const d = Math.abs(fv - tv);
+            if (d > maxDiff) maxDiff = d;
+            if (d > EPS) bad = true;
+          }
+          if ((fs == null) !== (tsma == null)) bad = true;
+          if (fs != null && tsma != null) {
+            const d = Math.abs(fs - tsma);
+            if (d > maxDiffSma) maxDiffSma = d;
+            if (d > EPS) bad = true;
+          }
+          if (bad) mismatches++;
+        }
+        totalCompared += compared;
+        totalDefined += defined;
+        totalMismatches += mismatches;
+        if (maxDiff > globalMaxDiff) globalMaxDiff = maxDiff;
+        if (maxDiffSma > globalMaxDiffSma) globalMaxDiffSma = maxDiffSma;
+
+        const cFull = full[idx]?.value ?? null;
+        const cTrunc = trunc[idx]?.value ?? null;
+        const cFullSma = full[idx]?.sma ?? null;
+        const cTruncSma = trunc[idx]?.sma ?? null;
+        cutoffs.push({
+          cutoffDate: etDateOf(candles[idx]?.ts ?? 0),
+          barsUsed: idx + 1,
+          comparedBars: compared,
+          definedBars: defined,
+          mismatches,
+          maxAbsDiff: maxDiff,
+          maxAbsDiffSma: maxDiffSma,
+          cutoffFullValue: round2(cFull),
+          cutoffTruncValue: round2(cTrunc),
+          cutoffDiff:
+            cFull != null && cTrunc != null
+              ? Math.abs(cFull - cTrunc)
+              : null,
+          cutoffFullSma: round2(cFullSma),
+          cutoffTruncSma: round2(cTruncSma),
+        });
+
+        if (idx === anchorIdx) {
+          anchorTruncValue = cTrunc;
+          anchorTruncSma = cTruncSma;
+        }
+        if (idx === detailIdx) {
+          detail = [];
+          for (let i = Math.max(0, idx - 7); i <= idx; i++) {
+            const fv = full[i]?.value ?? null;
+            const tv = trunc[i]?.value ?? null;
+            detail.push({
+              date: etDateOf(candles[i]?.ts ?? 0),
+              fullValue: round2(fv),
+              truncValue: round2(tv),
+              diff:
+                fv != null && tv != null ? Math.abs(fv - tv) : null,
+            });
+          }
+        }
+      }
+
+      const anchorFull = anchorIdx >= 0 ? (full[anchorIdx]?.value ?? null) : null;
+      const anchorFullSma =
+        anchorIdx >= 0 ? (full[anchorIdx]?.sma ?? null) : null;
+      // If the anchor was not itself a cutoff (e.g. it is the last
+      // bar), still compute its truncated value directly.
+      if (anchorIdx >= 0 && anchorTruncValue == null && anchorFull != null) {
+        const trunc = computeThermometer(
+          candles.slice(0, anchorIdx + 1),
+          settings,
+        );
+        anchorTruncValue = trunc[anchorIdx]?.value ?? null;
+        anchorTruncSma = trunc[anchorIdx]?.sma ?? null;
+      }
+
+      return {
+        symbol,
+        totalBars: n,
+        firstDate: etDateOf(candles[0]?.ts ?? 0),
+        lastDate: etDateOf(candles[n - 1]?.ts ?? 0),
+        settingsLen: settings.len,
+        settingsLong: settings.long,
+        passed: totalMismatches === 0 && globalMaxDiff <= EPS && globalMaxDiffSma <= EPS,
+        totalCompared,
+        totalDefined,
+        totalMismatches,
+        maxAbsDiff: globalMaxDiff,
+        maxAbsDiffSma: globalMaxDiffSma,
+        cutoffs,
+        anchor: {
+          found: anchorIdx >= 0,
+          date: ANCHOR_DATE,
+          fullValue: round2(anchorFull),
+          truncValue: round2(anchorTruncValue),
+          diff:
+            anchorFull != null && anchorTruncValue != null
+              ? Math.abs(anchorFull - anchorTruncValue)
+              : null,
+          fullSma: round2(anchorFullSma),
+          truncSma: round2(anchorTruncSma),
+          expectedValue: 42.85,
+          expectedSma: 709.92,
+          diffToExpected:
+            anchorFull != null ? Math.abs(anchorFull - 42.85) : null,
+          smaDiffToExpected:
+            anchorFullSma != null
+              ? Math.abs(anchorFullSma - 709.92)
+              : null,
+        },
+        detailLabel: etDateOf(candles[detailIdx]?.ts ?? 0),
+        detail,
+        testedAt: new Date().toISOString(),
+      };
     },
   }),
 

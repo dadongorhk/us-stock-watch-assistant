@@ -1,7 +1,7 @@
 {
   "entry": "client/dist/index.html",
   "managedCronJobs": [],
-  "name": "AI量化策略",
+  "name": "美股盯盘助手",
   "platformVersion": 31,
   "runtime": "typescript",
   "slug": "chang-qiao-xing-qing-tu-biao"

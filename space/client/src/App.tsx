@@ -2430,8 +2430,10 @@ function IntradayPanel({ data }: { data: ChartData }) {
 }
 
 /**
- * Capsule progress for the 同步长桥 button (user, 2026-11-27: 给我一个
- * 胶囊进度，里面是同步长桥，这样我就做到心中有数了）. The background
+ * Progress fill for the 同步长桥 button (user, 2026-11-27: 给我一个
+ * 胶囊进度，里面是同步长桥，这样我就做到心中有数了； the shape became
+ * a rounded-rectangle box matching the search input on 2026-11-29, the
+ * progress behaviour unchanged). The background
  * sync task exposes no real percentage — only its lifecycle via
  * taskStatus — so the capsule runs a staged estimate: it starts at 10%
  * and eases asymptotically toward a 90% cap while the task runs (fast at
@@ -2713,6 +2715,19 @@ export function App() {
   // the notice only shows after two in a row, and the next success
   // clears it and resets the count.
   const chartRefreshInFlightRef = useRef<Set<string>>(new Set());
+  // Render-visible mirror of the in-flight set (user, 2026-11-29: 新增
+  // 股票后在周 K 空状态点「拉取数据」按钮毫无反应）. The ref alone only
+  // guards duplicates: a pull started by the staleness effect or the
+  // auto-refresh round — or by the button itself — changed nothing on
+  // screen while the synchronous server call ran (a new symbol's call
+  // also backfills ~5 years of history server-side, so it can take a
+  // while), `busy` stayed false because no background task exists yet,
+  // and a tap during the flight was silently absorbed by the guard.
+  // The empty state reads this set instead, so a pull in flight shows
+  // 「拉取中…」 from the moment it starts until it settles.
+  const [chartPullKeys, setChartPullKeys] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  );
   const chartRefreshFailStreakRef = useRef(0);
   const quotesRefreshInFlightRef = useRef(false);
   const quotesRefreshFailStreakRef = useRef(0);
@@ -3003,7 +3018,14 @@ export function App() {
       }
     },
     onSettled: (_r, _e, args) => {
-      chartRefreshInFlightRef.current.delete(`${args.symbol}:${args.period}`);
+      const key = `${args.symbol}:${args.period}`;
+      chartRefreshInFlightRef.current.delete(key);
+      setChartPullKeys((prev) => {
+        if (!prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
     },
   });
   // Single-flight refresh starters: every trigger (auto-refresh round,
@@ -3020,6 +3042,9 @@ export function App() {
     const key = `${symbol}:${period}`;
     if (chartRefreshInFlightRef.current.has(key)) return;
     chartRefreshInFlightRef.current.add(key);
+    // Flip the visible 拉取中 state in the same tick as the tap, before
+    // the mutation's network call returns anything.
+    setChartPullKeys((prev) => new Set(prev).add(key));
     refreshChartMut.mutate({ symbol, period });
   };
   const syncMut = useMutation({
@@ -3071,17 +3096,15 @@ export function App() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["overview"] }),
     onError: () => setActionError("删除失败，请稍后再试"),
   });
-  // Two-tap remove confirm for 观察持仓 rows (user, 2026-11-27): the
+  // Two-tap remove confirm for watchlist rows (观察持仓 since user
+  // 2026-11-27; 主要持仓 added 2026-11-29 at the user's request): the
   // first tap on a row's small × arms it — the button turns into a red
   // 「确认删除」 pill — and a second tap within 10 seconds actually
   // removes the stock through removeWatchItem; letting the timer lapse
   // (or arming another row) disarms it. The window is deliberately
   // generous: on a phone the user may glance at the row before
   // confirming, and a too-tight fuse would read as the button ignoring
-  // taps. A lightweight guard against phone mis-taps, no modal. Only
-  // 观察持仓 rows get the button at all: 主要持仓 is a full mirror of
-  // the Longbridge app, so a delete there would just be undone by the
-  // next sync.
+  // taps. A lightweight guard against phone mis-taps, no modal.
   const [confirmRemoveId, setConfirmRemoveId] = useState<number | null>(null);
   const confirmRemoveTimerRef = useRef<number | null>(null);
   const askRemove = (id: number) => {
@@ -3403,6 +3426,13 @@ export function App() {
   const chartHasData = (chart.data?.candles.length ?? 0) > 0;
   const intradayHasData = (chart.data?.intraday.length ?? 0) > 0;
   const busy = tasks.length > 0 || syncPhase === "running";
+  // A chart pull counts as visibly in flight from its start (the mirror
+  // set above), not only once a background task exists — the direct
+  // channel answers synchronously with taskId null, so `busy` alone
+  // never lit up for it and the empty state looked dead (user,
+  // 2026-11-29).
+  const pulling =
+    busy || (symbol != null && chartPullKeys.has(`${symbol}:${period}`));
 
   const renderWatchItem = (item: WatchItem) => {
     const active = item.symbol === symbol;
@@ -3414,7 +3444,7 @@ export function App() {
           }`}
         >
           {/* The row's tap target is a div with role="button", not a
-              <button>: the 观察持仓 remove control is a real <button>
+              <button>: the row remove control is a real <button>
               nested in the code line (see the name cell below), and
               buttons cannot nest inside buttons. Keyboard support is
               wired by hand (Enter/Space), and key events coming from
@@ -3441,19 +3471,21 @@ export function App() {
                 <span className="num min-w-0 truncate text-[11px] leading-[14px] text-[var(--dim)]">
                   {item.symbol}
                 </span>
-                {/* Remove button — 观察持仓 rows only (user,
-                    2026-11-27): a small quiet × hugging the right of
-                    the code text in the name cell, far from the price
-                    area so it is hard to hit by accident. The first
-                    tap arms it into a red 「确认删除」 pill, the
-                    second tap removes the stock (see askRemove);
-                    clicks are stopPropagation'd so they never select
-                    the row. 主要持仓 rows render nothing here — that
-                    group mirrors the Longbridge app, so deleting
-                    there would not stick. min-h-0 overrides the theme's
-                    32px button floor so the code line keeps its
-                    height. */}
-                {activeSection?.groupKey === "g:观察持仓" &&
+                {/* Remove button — 观察持仓 rows since 2026-11-27,
+                    主要持仓 rows too since 2026-11-29 (user: 主要持仓
+                    也要像观察持仓一样，提供一个删除的小按钮）: a small
+                    quiet × hugging the right of the code text in the
+                    name cell, far from the price area so it is hard to
+                    hit by accident. The first tap arms it into a red
+                    「确认删除」 pill, the second tap removes the stock
+                    (see askRemove); clicks are stopPropagation'd so
+                    they never select the row. Deleting removes the
+                    watch item entirely (all group memberships), same
+                    as it always did from 观察持仓. min-h-0 overrides
+                    the theme's 32px button floor so the code line
+                    keeps its height. */}
+                {(activeSection?.groupKey === "g:观察持仓" ||
+                  activeSection?.groupKey === "g:主要持仓") &&
                   (confirmRemoveId === item.id ? (
                     <button
                       type="button"
@@ -3470,7 +3502,7 @@ export function App() {
                   ) : (
                     <button
                       type="button"
-                      aria-label={`从观察持仓删除 ${item.symbol}`}
+                      aria-label={`从${activeSection?.label ?? "持仓"}删除 ${item.symbol}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         askRemove(item.id);
@@ -3621,9 +3653,16 @@ export function App() {
   // intraday panel's top-left (its blank left-axis column) and
   // continues over the candle chart's blank left column; in the week
   // view, where there is no intraday panel, it starts at the candle
-  // chart's top-left. The standalone control row these used to occupy
-  // is gone — its height goes to the watchlist (six phone rows now)
-  // and the charts.
+  // chart's top-left. The MA section is framed by the hairline
+  // above it and the thin full-width line below it (in the day
+  // view the intraday panel's top border, showing through the
+  // translucent backdrop), and the group is vertically centered
+  // between those two lines with equal whitespace on both sides
+  // (user, 2026-11-29: MA5 到 MA225 也上下两条线里面居中； the
+  // section's own bottom divider was removed the same day — see
+  // the maLegend note). The standalone control
+  // row these used to occupy is gone — its height goes to the
+  // watchlist (six phone rows now) and the charts.
   const periodControls = (
     <>
       <div
@@ -3666,16 +3705,32 @@ export function App() {
     </>
   );
 
-  // MA legend / toggles: the lower half of the same left control
-  // column (user, 2026-11-28) — one toggle per line, centered, under
-  // a hairline divider. No longer a horizontal row over the candle
-  // chart's top-left. The four toggles are deliberately COMPACT
-  // (user, 2026-11-28: MA5 到 MA225 排列下来太占地方）: 10px type
-  // on a 14px line with half-step padding and NO row gap, and
-  // min-h-0 lifts the theme's 32px button floor — at the old size
-  // the stack ran ~140px tall and its MA120 / MA225 lines reached
-  // down into the thermometer chart's axis labels; the whole MA
-  // block is now ~64px and ends well above the thermometer band.
+  // MA legend / toggles: the lower section of the same left
+  // control column (user, 2026-11-28) — one toggle per line,
+  // centered. Its frame is the hairline under 自动刷新 above
+  // and, below MA225, the thin FULL-WIDTH line that shows
+  // through the column's translucent backdrop (in the day view
+  // the intraday panel's top border; the week view has none, so
+  // the group simply ends after its bottom padding there). An
+  // earlier build also drew the section's own short divider
+  // under MA225; the user removed it (2026-11-29: 下面短线下
+  // 还有一条细细的长线，把下面那个短的删掉） because the two
+  // lines stacked into a doubled rule. With the short divider
+  // gone the group is VERTICALLY CENTERED between the top
+  // hairline and that long thin line below (user, 2026-11-29:
+  // 将最上面和下面那条细细的居中）: the section takes
+  // pt-[11px] above MA5 and pb-3 below MA225 — together they
+  // move the group ~3px down and land the section's bottom
+  // edge on the long line (measured ~7px below where the old
+  // divider sat), so the whitespace above MA5 equals the
+  // whitespace below MA225. No longer a horizontal row over the
+  // candle chart's top-left. The four toggles are deliberately
+  // COMPACT (user, 2026-11-28: MA5 到 MA225 排列下来太占地方）:
+  // 10px type on a 14px line with half-step padding and NO row
+  // gap, and min-h-0 lifts the theme's 32px button floor — at
+  // the old size the stack ran ~140px tall and its MA120 /
+  // MA225 lines reached down into the thermometer chart's axis
+  // labels; the whole MA block is now ~64px.
   const maLegend = (
     <>
       {MA_DEFS.map((def) => (
@@ -3717,7 +3772,7 @@ export function App() {
               On desktop the title takes a line of its own and the three
               controls share ONE line below it. The control order is the
               same on phones and desktop (user, 2026-11-27, final
-              arrangement): 同步长桥 capsule on the left, the search box
+              arrangement): 同步长桥 box button on the left, the search box
               (flex-1) in the middle, and 切换持仓 at the far right —
               the group switcher moved out of the left slot to the right
               end of the row, its function unchanged (label = the group
@@ -3772,7 +3827,7 @@ export function App() {
                   onChange={(e) => setAddInput(e.target.value)}
                   placeholder="输入股票代码"
                   aria-label="股票代码"
-                  className="w-full rounded-md border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-1.5 text-xs outline-none placeholder:text-[var(--dim)] focus:border-[var(--accent)] sm:text-sm"
+                  className="w-full rounded-md border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-1.5 text-center text-xs outline-none placeholder:text-[var(--dim)] focus:border-[var(--accent)] sm:text-sm"
                 />
                 {addError && (
                   <p className="mt-1 text-xs text-[var(--up)]">{addError}</p>
@@ -3786,7 +3841,9 @@ export function App() {
                 添加
               </button>
             </form>
-            {/* 同步长桥 capsule (user, 2026-11-27): the button itself
+            {/* 同步长桥 progress button (user, 2026-11-27; box shape
+                  since 2026-11-29 — rounded-md like the search input
+                  beside it, not a capsule): the button itself
                   becomes the progress bar. Its width is fixed per
                   breakpoint in every state so the header row never
                   shifts when a sync starts or ends. On phones the
@@ -3827,7 +3884,7 @@ export function App() {
                     : undefined
                 }
                 onClick={() => syncMut.mutate()}
-                className={`relative order-1 inline-flex h-8 w-[72px] shrink-0 items-center justify-center overflow-hidden rounded-full border text-[11px] transition-colors lg:w-[108px] lg:text-xs ${
+                className={`relative order-1 inline-flex h-8 w-[72px] shrink-0 items-center justify-center overflow-hidden rounded-md border text-[11px] transition-colors lg:w-[108px] lg:text-xs ${
                   syncPhase === "failed"
                     ? "border-[var(--up)] bg-[var(--surface-alt)] text-[var(--text)]"
                     : syncPhase === "idle"
@@ -4106,27 +4163,40 @@ export function App() {
                   is anchored to its top-left corner. */}
               <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
                 {/* Left control column (user, 2026-11-28: 日K、周K、
-                    自动刷新、MA5/30/120/225 在左边缘一列垂直堆叠、
+                    自动刷新、MA5/30/120/225 在左边缘一列垂直排列、
                     居中对齐）: pinned to the chart column's far left
                     edge, every item centered in the column. In the
                     day view it starts over the intraday panel's
-                    top-left corner — its blank left-axis column — and
-                    continues over the candle chart's blank left
+                    top-left corner — its blank left-axis column —
+                    and continues over the candle chart's blank left
                     column; in the week view (no intraday panel) it
-                    starts at the candle chart's top-left. A
-                    translucent backdrop keeps the labels readable over
-                    any line that passes underneath. The column is
-                    exactly CHART_AXIS_WIDTH wide — the blank axis
-                    column it overlays, so no plot area is covered —
-                    and starts at the same left-1 inset as the chart
-                    container's mx-1, which puts its horizontal center
-                    on the SAME vertical line as the thermometer
-                    chart's control stack below (温度染色 / 设置，
-                    centered in its own CHART_AXIS_WIDTH column inside
-                    that mx-1 container): the two stacks share one
-                    center line (user, 2026-11-28: 是跟上面的日K、周K
-                    还有MA5这些居中对齐）. At content width (~52px)
-                    the centers sat ~5px apart. */}
+                    starts at the candle chart's top-left. The MA
+                    toggles form the column's lower section, framed
+                    by the hairline under 自动刷新 above and the
+                    thin full-width line showing through the
+                    backdrop below MA225 (the intraday panel's top
+                    border in the day view), and the MA group sits
+                    VERTICALLY CENTERED between those two lines:
+                    pt-[11px] above MA5, pb-3 below MA225 — the
+                    section's bottom edge lands on that long line
+                    (the section's own short divider under MA225
+                    was deleted, user, 2026-11-29: it doubled the
+                    long line just beneath it), so the whitespace
+                    over MA5 equals the whitespace under MA225. A
+                    translucent backdrop keeps the labels
+                    readable over any line that passes underneath.
+                    The column is exactly CHART_AXIS_WIDTH wide —
+                    the blank axis column it overlays, so no plot
+                    area is covered — and starts at the same left-1
+                    inset as the chart container's mx-1, which puts
+                    its horizontal center on the SAME vertical line
+                    as the thermometer chart's control stack below
+                    (温度染色 / 设置， centered in its own
+                    CHART_AXIS_WIDTH column inside that mx-1
+                    container): the stacks share one center line
+                    (user, 2026-11-28: 是跟上面的日K、周K还有MA5
+                    这些居中对齐）. At content width (~52px) the
+                    centers sat ~5px apart. */}
                 <div
                   className="absolute left-1 top-[5px] z-20 flex flex-col items-center rounded bg-[#131722]/75 px-1 py-1"
                   style={{ width: CHART_AXIS_WIDTH }}
@@ -4134,7 +4204,7 @@ export function App() {
                   {periodControls}
                   {chart.data && chartHasData && (
                     <div
-                      className="mt-1 flex flex-col items-center gap-0 border-t border-[var(--border)] pt-1"
+                      className="mt-1 flex flex-col items-center gap-0 border-t border-[var(--border)] pb-3 pt-[11px]"
                       aria-label="均线开关"
                     >
                       {maLegend}
@@ -4164,25 +4234,27 @@ export function App() {
                   ) : (
                     <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
                       <p className="text-sm text-[var(--dim)]">
-                        {busy
+                        {pulling
                           ? "正在拉取行情数据，稍等几秒…"
                           : "这个周期还没有数据。点下面按钮拉取。"}
                       </p>
-                      {!busy && symbol && (
+                      {symbol && (
                         <button
                           type="button"
+                          disabled={pulling}
                           onClick={() => startChartRefresh(symbol, period)}
-                          className="rounded-md bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#06251f]"
+                          className="rounded-md bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[#06251f] disabled:cursor-wait disabled:opacity-60"
                         >
-                          拉取数据
+                          {pulling ? "拉取中…" : "拉取数据"}
                         </button>
                       )}
                     </div>
                   )}
-                  {/* The MA toggles are NOT here anymore: they form
-                      the lower half of the left control column above
-                      (user, 2026-11-28), one continuous stack with
-                      日K / 周K / 自动刷新. */}
+                  {/* The MA toggles are NOT here: they sit in the
+                      left control column above, under the hairline
+                      below 自动刷新， vertically centered between
+                      that hairline and the thin full-width line
+                      below MA225 (user, 2026-11-29). */}
                 </div>
 
                 {period === "day" && chart.data && chartHasData && (
@@ -4202,7 +4274,7 @@ export function App() {
                         />
                       ) : (
                         <div className="absolute inset-0 flex items-center justify-center px-6 text-center text-sm text-[var(--dim)]">
-                          {busy
+                          {pulling
                             ? "正在拉取今日分时…"
                             : "还没有今日分时数据，自动刷新会连同日 K 一起拉取。"}
                         </div>
@@ -4333,6 +4405,16 @@ export function App() {
             <div className="mt-4 flex justify-end gap-2">
               <button
                 type="button"
+                onClick={() => {
+                  setSettingsDraft({ ...THERMO_DEFAULTS_CLIENT });
+                  setSettingsError(null);
+                }}
+                className="mr-auto rounded-md border border-[var(--border)] px-4 py-2 text-sm"
+              >
+                重置参数
+              </button>
+              <button
+                type="button"
                 onClick={() => setSettingsDraft(null)}
                 className="rounded-md border border-[var(--border)] px-4 py-2 text-sm"
               >
@@ -4350,6 +4432,7 @@ export function App() {
           </div>
         </div>
       )}
+
     </div>
   );
 }
